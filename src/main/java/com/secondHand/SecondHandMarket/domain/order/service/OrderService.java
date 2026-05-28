@@ -289,9 +289,9 @@ public class OrderService {
         );
 
         // ★ 테스트용 — 토스 승인 후 DB 업데이트 전에 강제 예외
-        if (true) {
-            throw new RuntimeException("테스트: 의도적 실패");
-        }
+//        if (true) {
+//            throw new RuntimeException("테스트: 의도적 실패");
+//        }
 
 
         // paymentKey 저장 + 상태 PAID로 변경 (Dirty Checking → 자동 UPDATE)
