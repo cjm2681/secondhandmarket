@@ -42,7 +42,7 @@ public class Orders extends BaseEntity {
 
     // 주문 취소
     public void cancel() {
-        if (this.status != OrderStatus.PAID) {
+        if (this.status != OrderStatus.PAID && this.status != OrderStatus.READY) {
             throw new CustomException(ErrorCode.ORDER_CANNOT_CANCEL);
         }
         this.status = OrderStatus.CANCELLED;
