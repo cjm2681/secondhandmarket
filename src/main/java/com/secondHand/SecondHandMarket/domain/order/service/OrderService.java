@@ -263,6 +263,12 @@ public class OrderService {
             throw new CustomException(ErrorCode.PAYMENT_AMOUNT_MISMATCH);
         }
 
+        // 이미 PAID면 웹훅이 먼저 처리한 것 → 그냥 성공 반환
+        if (order.getStatus() == OrderStatus.PAID) {
+            Payment payment = paymentRepository.findByOrderId(order.getId())
+                    .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND));
+            return OrderResponse.from(order, payment);
+        }
 
         // 승인 성공 → 상태 업데이트
         Payment payment = paymentRepository.findByOrderId(order.getId())
