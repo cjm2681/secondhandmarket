@@ -85,6 +85,18 @@ public enum ErrorCode {
     PAYMENT_NOT_FOUND(HttpStatus.NOT_FOUND, "결제 정보가 존재하지 않습니다"),
     PRODUCT_CONFLICT(HttpStatus.CONFLICT, "다른 사용자가 먼저 구매했습니다. 다시 시도해주세요"),
 
+    // 구매 확정 불가 메세지
+    ORDER_CANNOT_CONFIRM(HttpStatus.BAD_REQUEST, "결제 완료 상태에서만 구매 확정이 가능합니다"),
+
+    ORDER_ALREADY_CONFIRMED(HttpStatus.BAD_REQUEST, "구매 확정된 주문은 취소할 수 없습니다"),
+
+    //포인트
+    INSUFFICIENT_POINT(HttpStatus.BAD_REQUEST, "포인트가 부족합니다"),
+
+    // 출금
+    WITHDRAWAL_NOT_FOUND(HttpStatus.NOT_FOUND, "출금 신청을 찾을 수 없습니다"),
+    WITHDRAWAL_ALREADY_PROCESSED(HttpStatus.BAD_REQUEST, "이미 처리된 출금 신청입니다"),
+
 
     // 채팅
     CHAT_ROOM_NOT_FOUND(HttpStatus.NOT_FOUND, "존재하지 않는 채팅방입니다"),

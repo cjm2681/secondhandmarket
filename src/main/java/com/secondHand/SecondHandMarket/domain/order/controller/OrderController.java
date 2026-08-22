@@ -8,6 +8,7 @@ import com.secondHand.SecondHandMarket.global.response.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
+import org.h2.expression.Variable;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -84,6 +85,15 @@ public class OrderController {
                 orderService.confirmPayment(userId, request)));
     }
 
+
+    // 구매 확정
+    @PatchMapping("/{orderId}/confirm")
+    public ResponseEntity<ApiResponse<OrderResponse>> confirmOrder(
+            @PathVariable("orderId") Long orderId,
+            @AuthenticationPrincipal Long userId) {
+        return ResponseEntity.ok(ApiResponse.ok("구매 확정 완료",
+                orderService.confirmOrder(orderId, userId)));
+    }
 
 
 }

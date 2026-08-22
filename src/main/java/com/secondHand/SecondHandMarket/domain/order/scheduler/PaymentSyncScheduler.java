@@ -15,6 +15,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
 import java.util.List;
 
 @Component
@@ -70,4 +71,30 @@ public class PaymentSyncScheduler {
             }
         }
     }
+
+    // 7일 지난 PAID 주문 자동 확정
+    @Scheduled(cron = "0 0 3 * * *") // 매일 새벽 3시 실행
+    // @Scheduled(fixedDelay = 10000) // 테스트용 10초
+    @Transactional
+    public void autoConfirmOrders() {
+
+        LocalDateTime sevenDaysAgo = LocalDateTime.now().minusDays(7);
+
+        List<Orders> paidOrders = orderRepository
+                .findByStatusAndCreatedAtBefore(OrderStatus.PAID, sevenDaysAgo);
+
+        if (paidOrders.isEmpty()) {
+            log.info("[자동확정 배치] 대상 주문 없음");
+            return;
+        }
+
+        log.warn("[자동확정 배치] 대상 주문 {}건 처리 시작", paidOrders.size());
+
+        for (Orders order : paidOrders) {
+            order.confirm();
+            log.info("[자동확정 배치] orderId: {} 자동 확정 완료", order.getId());
+        }
+    }
+
+
 }

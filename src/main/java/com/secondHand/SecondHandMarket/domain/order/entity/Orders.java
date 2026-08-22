@@ -7,6 +7,7 @@ import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
 import jakarta.persistence.*;
 import lombok.*;
+import org.hibernate.query.Order;
 
 @Entity
 @Table(name = "orders")
@@ -42,6 +43,9 @@ public class Orders extends BaseEntity {
 
     // 주문 취소
     public void cancel() {
+        if (this.status == OrderStatus.CONFIRMED) {
+            throw new CustomException(ErrorCode.ORDER_ALREADY_CONFIRMED);
+        }
         if (this.status != OrderStatus.PAID && this.status != OrderStatus.READY) {
             throw new CustomException(ErrorCode.ORDER_CANNOT_CANCEL);
         }
@@ -56,6 +60,14 @@ public class Orders extends BaseEntity {
     // 토스 승인 요청 직전 상태 변경
     public void confirming() {
         this.status = OrderStatus.CONFIRMING;
+    }
+
+    // 구매 확정
+    public void confirm() {
+        if (this.status != OrderStatus.PAID) {
+            throw new CustomException(ErrorCode.ORDER_CANNOT_CONFIRM);
+        }
+        this.status = OrderStatus.CONFIRMED;
     }
 
 }

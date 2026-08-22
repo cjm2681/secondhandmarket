@@ -7,6 +7,7 @@ import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
 
@@ -53,5 +54,9 @@ public interface OrderRepository extends JpaRepository<Orders, Long> {
             Long buyerId, Long productId, OrderStatus status);
 
     Optional<Orders> findByTossOrderId(String tossOrderId);
+
+
+    // PAID 상태이면서 특정 시간 이전에 생성된 주문 조회
+    List<Orders> findByStatusAndCreatedAtBefore(OrderStatus status, LocalDateTime dateTime);
 
 }

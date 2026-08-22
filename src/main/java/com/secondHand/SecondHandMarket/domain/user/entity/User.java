@@ -1,6 +1,8 @@
 package com.secondHand.SecondHandMarket.domain.user.entity;
 
 import com.secondHand.SecondHandMarket.global.entity.BaseEntity;
+import com.secondHand.SecondHandMarket.global.exception.CustomException;
+import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
 import jakarta.persistence.*;
 import lombok.*;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -40,6 +42,10 @@ public class User extends BaseEntity {
     @Builder.Default
     private boolean emailVerified = false;
 
+    @Column(nullable = false)
+    @Builder.Default
+    private int point = 0;
+
 
     // 이메일 인증 완료 처리
     public void verifyEmail() {
@@ -64,6 +70,19 @@ public class User extends BaseEntity {
     // 비밀번호 수정
     public void updatePassword(String encodedPassword) {
         this.password = encodedPassword;
+    }
+
+    // 포인트 적립
+    public void addPoint(int amount) {
+        this.point += amount;
+    }
+
+    // 포인트 차감
+    public void deductPoint(int amount) {
+        if (this.point < amount) {
+            throw new CustomException(ErrorCode.INSUFFICIENT_POINT);
+        }
+        this.point -= amount;
     }
 
 }

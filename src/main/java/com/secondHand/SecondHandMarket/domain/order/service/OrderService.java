@@ -9,6 +9,9 @@ import com.secondHand.SecondHandMarket.domain.order.entity.Payment;
 import com.secondHand.SecondHandMarket.domain.order.entity.PaymentStatus;
 import com.secondHand.SecondHandMarket.domain.order.repository.OrderRepository;
 import com.secondHand.SecondHandMarket.domain.order.repository.PaymentRepository;
+import com.secondHand.SecondHandMarket.domain.point.entity.PointHistory;
+import com.secondHand.SecondHandMarket.domain.point.entity.PointType;
+import com.secondHand.SecondHandMarket.domain.point.repository.PointHistoryRepository;
 import com.secondHand.SecondHandMarket.domain.product.entity.Product;
 import com.secondHand.SecondHandMarket.domain.product.entity.ProductStatus;
 import com.secondHand.SecondHandMarket.domain.product.repository.ProductRepository;
@@ -18,6 +21,7 @@ import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
 import jakarta.persistence.OptimisticLockException;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -28,6 +32,7 @@ import java.util.UUID;
 @Service
 @RequiredArgsConstructor
 @Transactional(readOnly = true)
+@Slf4j
 public class OrderService {
 
     private final OrderRepository orderRepository;
@@ -38,6 +43,8 @@ public class OrderService {
     private final TossPaymentService tossPaymentService;
 
     private final OrderStatusUpdater orderStatusUpdater;
+
+    private final PointHistoryRepository pointHistoryRepository;
 
     // 주문 + Mock 결제 생성 (트랜잭션 핵심)
     @Transactional
@@ -301,6 +308,45 @@ public class OrderService {
         // 상품 상태 SOLD로 변경 → 다른 사람이 구매 불가
         // Dirty Checking으로 자동 UPDATE (별도 save() 불필요)
         order.getProduct().updateStatus(ProductStatus.SOLD);
+
+        return OrderResponse.from(order, payment);
+    }
+
+
+    @Transactional
+    public OrderResponse confirmOrder(Long orderId, Long userId) {
+        Orders order = orderRepository.findById(orderId)
+                .orElseThrow(() -> new CustomException(ErrorCode.ORDER_NOT_FOUND));
+
+        // 본인 주문인지 확인
+        if (!order.getBuyer().getId().equals(userId)) {
+            throw new CustomException(ErrorCode.ORDER_FORBIDDEN);
+        }
+
+        order.confirm();
+
+        // 판매자 포인트 적립 (수수료 3% 차감)
+        User seller = order.getProduct().getSeller();
+        int fee = (int) (order.getTotalPrice() * 0.03);
+        int earnAmount = order.getTotalPrice() - fee;
+
+        seller.addPoint(earnAmount);
+
+        // 포인트 내역 기록
+        PointHistory history = PointHistory.builder()
+                .user(seller)
+                .amount(earnAmount)
+                .type(PointType.EARN)
+                .description("판매 정산 - " + order.getProduct().getTitle())
+                .balanceAfter(seller.getPoint())
+                .build();
+        pointHistoryRepository.save(history);
+
+        log.info("[구매확정] orderId: {}, buyerId: {}, 판매자 포인트 적립: {}원 (수수료 {}원)",
+                orderId, userId, earnAmount, fee);
+
+        Payment payment = paymentRepository.findByOrderId(orderId)
+                .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND));
 
         return OrderResponse.from(order, payment);
     }

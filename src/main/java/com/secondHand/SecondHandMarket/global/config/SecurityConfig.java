@@ -70,6 +70,8 @@ public class SecurityConfig {
                     .requestMatchers("/ws-chat/**").permitAll()  // WebSocket 엔드포인트
                     .requestMatchers("/api/chat/**").authenticated()
                     .requestMatchers("/api/webhook/**").permitAll()
+                    .requestMatchers("/api/point/admin/**").hasRole("ADMIN")
+                    .requestMatchers("/api/point/**").authenticated()
                     .requestMatchers(
                             "/swagger-ui/**",
                             "/swagger-ui.html",
