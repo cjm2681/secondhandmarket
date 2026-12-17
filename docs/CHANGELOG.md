@@ -147,3 +147,29 @@
 - 같은 2개를 H2 + 더미 환경변수로 따로 실행: **둘 다 통과**.
   - `contextLoads`: 새 JPQL 쿼리를 포함해 컨텍스트가 정상적으로 떴다.
   - `OrderServiceConcurrencyTest`: 100명 동시 예약 → 1명 성공, 99명 실패(낙관적 락 동작 유지).
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## [1-A 후속] 2026-12-17 — 실제 MySQL로 재검증 + 동시성 테스트를 반복 실행 가능하게 수정
+
+**배경**
+- Windows 사용자 환경변수(`DB_USERNAME`, `JWT_SECRET`, `TOSS_SECRET_KEY` 등)를 등록한 뒤, 실제 MySQL(3307)과 Redis(6379)로 전체 테스트를 다시 실행했다.
+  - 토스 키가 테스트 키(`test_sk_`로 시작)인지는 접두사만 확인했다. 값은 출력하지 않았다.
+
+**1차 실행 결과**: 16개 중 15개 통과, 1개 실패
+- `contextLoads`가 **실제 MySQL에서 통과**했다. 1-A의 JPQL 벌크 UPDATE 쿼리가 운영과 같은 DB에서도 정상 동작한다.
+- `OrderServiceConcurrencyTest`가 `Duplicate entry 'seller@test.com'`으로 실패했다. **이번 수정과는 무관한 기존 테스트 결함**이다.
+  - 이 테스트는 고정 이메일(`seller@test.com`, `buyer1~100@test.com`)로 회원을 저장하고 정리하지 않는다. 그래서 이전 실행 데이터가 로컬 DB에 남아, 두 번째 실행부터는 항상 실패했다.
+
+**수정한 부분** (`src/test/.../domain/order/OrderServiceConcurrencyTest.java`)
+- 실행마다 고유한 접미사(`runId`, UUID 8자리)를 이메일과 닉네임에 붙인다.
+- `@AfterEach`에서 이 테스트가 만든 데이터만 FK 순서대로 삭제한다(`JdbcTemplate`).
+  - 순서: payment → orders → product_image → product → users
+- `ExecutorService.shutdown()`을 추가해 테스트 JVM에 스레드가 남지 않게 했다.
+- 사용하지 않는 `OrderRepository` 주입을 제거했다.
+
+**결과**
+- `./gradlew test`: **16개 전부 통과**(단위 14개 + `@SpringBootTest` 2개, 실제 MySQL·Redis 사용).
+- 동시성 테스트: 100명 동시 예약 → 1명 성공, 99명 실패.
+- 동시성 테스트만 한 번 더 실행(`--rerun-tasks`)해도 통과했다. 이제 반복 실행할 수 있다.
+- 참고: 수정 전 실행에서 남은 `seller@test.com`, `buyer1~100@test.com` 회원과 상품·주문 데이터는 로컬 DB에 그대로 있다. 사용자 DB라서 임의로 지우지 않았다.

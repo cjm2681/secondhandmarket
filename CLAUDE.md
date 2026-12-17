@@ -1,0 +1,73 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## 개요
+
+중고거래 마켓 백엔드 — Spring Boot 4 (Java 17, Gradle). 상품, 커뮤니티 게시판, 1:1 채팅, 토스페이먼츠 결제, 판매자 포인트/출금, 관리자 기능을 제공한다. React/Vite 프론트엔드는 별도 저장소(`../secondhand-market-front`)에 있으며 `VITE_API_URL`, `@stomp/stompjs` + SockJS, 토스 클라이언트 키를 사용한다. 코드 주석과 사용자 노출 메시지는 한국어로 작성한다 — 이 관례를 유지할 것.
+
+## 명령어
+
+```bash
+./gradlew bootRun                 # 실행 (src/main/resources/application.yaml 필요 — 설정 참고)
+./gradlew build                   # 컴파일 + 테스트
+./gradlew bootJar -x test         # CI에서 빌드하는 방식
+./gradlew test                    # 전체 테스트
+./gradlew test --tests "com.secondHand.SecondHandMarket.domain.order.OrderServiceTest"
+./gradlew test --tests "*OrderServiceTest.메서드명"
+```
+
+Windows에서는 `gradlew.bat`을 쓰거나 Git Bash에서 `./gradlew`를 사용한다. Swagger UI: `/swagger-ui.html`.
+
+## 설정
+
+- `application.yaml`(및 `application-*.yaml`)은 시크릿이 들어 있어 **gitignore** 대상이다. 커밋된 템플릿은 `application.yaml.example`. `prod` 프로필 정의: MySQL `localhost:3307`, Redis `localhost:6379`, Gmail SMTP, JWT 시크릿, AWS S3(`secondhand-market-images`, ap-northeast-2), 토스 시크릿 키. 사용 환경변수: `DB_USERNAME`, `MAIL_USERNAME` 등.
+- `applicationDev.yaml`은 `dev` 프로필 버전이다(H2 인메모리 MySQL 모드, `ddl-auto: create-drop`, `data.sql` 시딩, `/h2-console`). 파일명 규칙상 Spring이 자동으로 읽지 않으므로, 사용하려면 내용을 `application.yaml`에 옮겨 넣어야 한다.
+- Redis는 모든 프로필에서 필수다(리프레시 토큰, 이메일 인증, 게시글 조회수 중복 방지, 채팅 Pub/Sub).
+- `@SpringBootTest` 테스트(예: `OrderServiceConcurrencyTest`)는 현재 `application.yaml` 기준으로 전체 컨텍스트를 띄우므로 DB + Redis가 실행 중이어야 한다. `OrderServiceTest`는 순수 Mockito 단위 테스트다.
+
+## 배포
+
+`.github/workflows/deploy.yml`: `main` 푸시 → `bootJar -x test` → JAR를 서버로 scp → `docker compose up --build -d backend`. CI에서 테스트는 실행되지 않는다.
+
+## 아키텍처
+
+패키지 루트 `com.secondHand.SecondHandMarket`:
+- `domain/<기능>/{controller,dto,entity,repository,service}` — 기능: `admin, auth, board, chat, order, point, product, user`. user의 리포지토리 패키지는 대문자 `domain.user.Repository`임에 주의.
+- `global/` — `config`(Security, Redis, WebSocket, S3, Swagger, CORS), `jwt`, `exception`, `response`, `entity/BaseEntity`, `util/SecurityUtil`.
+
+### 공통 규칙
+- **응답**: 컨트롤러는 `ApiResponse.ok(data)` / `ApiResponse.ok(message, data)`로 `ResponseEntity<ApiResponse<T>>`를 반환한다.
+- **예외**: `new CustomException(ErrorCode.X)`를 던진다. 새 에러는 `ErrorCode` enum에 추가(HttpStatus + 한국어 메시지). `GlobalExceptionHandler`가 `CustomException`, `@Valid` 실패(첫 번째 필드 메시지, 400), 낙관적 락 실패(409 `PRODUCT_CONFLICT`)를 처리한다.
+- **인증**: Stateless JWT. `JwtFilter`가 `userId`(Long)를 principal로, `ROLE_<role>`을 권한으로 설정한다. 컨트롤러에서는 `@AuthenticationPrincipal Long userId`로 꺼낸다. 본인 또는 관리자 권한 확인에는 `SecurityUtil.getCurrentUserRole()`(`"ADMIN"`/`"USER"` 반환)을 쓴다. 리프레시 토큰은 Redis `RT:{userId}`에 저장된다. URL 접근 규칙은 `SecurityConfig`에 모여 있으므로 새 공개/관리자 엔드포인트는 반드시 여기에 등록한다(`/api/admin/**`, `/api/point/admin/**`는 ADMIN 필요).
+- **CORS**는 `SecurityConfig`와 `WebMvcConfig` 양쪽에 설정되어 있다. 허용 Origin 추가 시 둘 다 수정할 것.
+- 엔티티는 `BaseEntity`를 상속한다(JPA Auditing `createdAt`/`updatedAt`, 메인 클래스에 `@EnableJpaAuditing`). 상태 변경은 명시적 `save()`보다 엔티티 메서드 + Dirty Checking으로 처리한다.
+- Redis 키 prefix: `RT:` 리프레시 토큰, `EV:` 이메일 인증, `chat:{roomId}` Pub/Sub 채널.
+
+### 채팅 (WebSocket + Redis Pub/Sub)
+STOMP 엔드포인트 `/ws-chat`(SockJS). 클라이언트는 `/pub/chat/{roomId}`로 전송하고 `/sub/chat/{roomId}`를 구독한다. `StompAuthInterceptor`가 STOMP `CONNECT` 시점에 JWT를 검증한다(HTTP `/ws-chat/**`는 permitAll). 흐름: `ChatController` → `ChatService` 저장 → `ChatPublisher`가 Redis `chat:{roomId}`에 발행 → `ChatSubscriber`(`chat:*` 구독) → `SimpMessagingTemplate`으로 `/sub/chat/{roomId}`에 브로드캐스트. 이 구조로 여러 서버 인스턴스 간 채팅이 공유된다.
+
+### 주문 & 결제 (토스)
+주문 상태 `READY → CONFIRMING → PAID → CONFIRMED`(또는 `CANCELLED`), 상품 상태 `SALE → RESERVED → SOLD`.
+1. `OrderService.createReady` — 생성한 `tossOrderId`로 READY 주문/결제를 만들고, 가격을 스냅샷하며, 상품을 `RESERVED`로 바꾼다. `Product`에 `@Version`이 있어 동시 예약 시 `PRODUCT_CONFLICT`로 실패한다(`OrderServiceConcurrencyTest` 참고). 같은 구매자/상품의 기존 READY 주문은 먼저 삭제된다.
+2. `OrderService.confirmPayment` — 구매자 본인 여부와 금액(저장된 `totalPrice`와 비교)을 검증한 뒤, 토스 호출 *전에* `OrderStatusUpdater.markAsConfirming`이 `REQUIRES_NEW` 트랜잭션으로 CONFIRMING을 커밋한다. 덕분에 토스 승인 후 DB 업데이트가 실패해도 CONFIRMING 레코드가 남아 감지할 수 있다. 이미 PAID인 주문은 성공으로 반환한다(웹훅이 먼저 처리한 경우).
+3. 정합성 복구: `WebhookController`(`/api/webhook`, permitAll)는 CONFIRMING 주문에 대해서만 토스 `PAYMENT_STATUS_CHANGED`를 처리한다. `PaymentSyncScheduler`는 5분마다 CONFIRMING 주문을 토스에 조회한다(DONE → PAID/SOLD, ABORTED/EXPIRED → CANCELLED/SALE).
+4. 취소/실패 시 상품은 `SALE`로 복구된다.
+5. `confirmOrder`(구매 확정) → CONFIRMED로 바꾸고 판매자에게 수수료 3%를 뺀 포인트를 적립하며 `PointHistory`를 기록한다. `PaymentSyncScheduler.autoConfirmOrders`는 7일 지난 PAID 주문을 매일 03:00에 자동 확정한다.
+6. `PointService`: 출금 신청 시 포인트를 차감하고, 관리자가 승인/거절한다(거절 시 포인트 환원). 모든 변동은 `PointHistory`에 기록된다(차감은 음수).
+
+레거시 Mock 결제 경로(`POST /api/orders`, `OrderService.create`)는 결제 없이 PAID 처리되는 보안 구멍이라 삭제됐다(docs/CHANGELOG.md 1-1). 주문은 반드시 `createReady` → 토스 결제창 → `confirmPayment` 흐름을 거친다.
+
+### 이미지
+`ImageService`는 S3의 `products/{uuid}.확장자`에 업로드하고 S3 공개 URL을 저장한다. 예전 로컬 디스크(`uploads/`) 구현은 주석 처리되어 있다.
+
+
+
+### 지침
+깃허브 커밋메세지는 한글로 한다.
+수정해야할 사항들 먼저 docs/BEFORE_CHANGE.md에 내가 먼저 볼 수 있게 적어줘.
+
+코드 수정 시 docs/CHANGELOG.md에 빠짐없이 기록해줘. 수정한 부분, 이유, 결과 자세히 적어줘. 
+수정할 것들이 여러개라 주제나 기능이 다르다면 구분선을 ㅡㅡㅡㅡ이걸로 해서 구분해서 적어줘.
+그리고 항상 수정 후에는 무조건 테스트를 돌려봐서 문제가 없는지 체크해.
+주석 자세히 달아줘.
