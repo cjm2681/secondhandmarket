@@ -2,7 +2,7 @@ package com.secondHand.SecondHandMarket.domain.point.controller;
 
 import com.secondHand.SecondHandMarket.domain.point.dto.WithdrawalRequest;
 import com.secondHand.SecondHandMarket.domain.point.dto.WithdrawalResponse;
-import com.secondHand.SecondHandMarket.domain.point.entity.PointHistory;
+import com.secondHand.SecondHandMarket.domain.point.dto.PointHistoryResponse;
 import com.secondHand.SecondHandMarket.domain.point.service.PointService;
 import com.secondHand.SecondHandMarket.global.response.ApiResponse;
 import jakarta.validation.Valid;
@@ -38,8 +38,9 @@ public class PointController {
     }
 
     // 내 포인트 내역
+    // 엔티티(PointHistory) 대신 DTO(PointHistoryResponse)로 반환 → User 정보(비밀번호 해시 등) 노출 방지
     @GetMapping("/history")
-    public ResponseEntity<ApiResponse<List<PointHistory>>> getMyPointHistory(
+    public ResponseEntity<ApiResponse<List<PointHistoryResponse>>> getMyPointHistory(
             @AuthenticationPrincipal Long userId) {
         return ResponseEntity.ok(ApiResponse.ok(
                 pointService.getMyPointHistory(userId)));

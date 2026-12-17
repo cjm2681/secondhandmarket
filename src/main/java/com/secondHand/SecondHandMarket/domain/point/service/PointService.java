@@ -1,5 +1,6 @@
 package com.secondHand.SecondHandMarket.domain.point.service;
 
+import com.secondHand.SecondHandMarket.domain.point.dto.PointHistoryResponse;
 import com.secondHand.SecondHandMarket.domain.point.dto.WithdrawalRequest;
 import com.secondHand.SecondHandMarket.domain.point.dto.WithdrawalResponse;
 import com.secondHand.SecondHandMarket.domain.point.entity.PointHistory;
@@ -21,6 +22,9 @@ import java.util.List;
 
 @Service
 @RequiredArgsConstructor
+@Transactional(readOnly = true)     // 기본 읽기 전용 (다른 서비스와 동일한 관례)
+                                    // 조회 메서드(내역/목록)도 트랜잭션 안에서 LAZY 로딩이 안전하게 동작
+                                    // 쓰기 메서드에만 @Transactional 개별 선언
 @Slf4j
 public class PointService {
 
@@ -72,8 +76,12 @@ public class PointService {
     }
 
     // 내 포인트 내역 조회
-    public List<PointHistory> getMyPointHistory(Long userId) {
-        return pointHistoryRepository.findByUserIdOrderByCreatedAtDesc(userId);
+    // 엔티티를 그대로 반환하지 않고 DTO로 변환 (User 연관관계 직렬화 → 민감정보 노출/프록시 오류 방지)
+    public List<PointHistoryResponse> getMyPointHistory(Long userId) {
+        return pointHistoryRepository.findByUserIdOrderByCreatedAtDesc(userId)
+                .stream()
+                .map(PointHistoryResponse::from)
+                .toList();
     }
 
 
@@ -124,10 +132,12 @@ public class PointService {
         user.addPoint(withdrawal.getAmount());
 
         // 포인트 내역 기록
+        // type = REFUND: 출금 거절로 돌려받은 포인트
+        //   (이전에는 EARN으로 기록되어 "판매 정산 적립"과 구분되지 않았음 → 정산 내역 집계 시 섞이는 문제)
         PointHistory history = PointHistory.builder()
                 .user(user)
                 .amount(withdrawal.getAmount())  // 환원이라 양수
-                .type(PointType.EARN)
+                .type(PointType.REFUND)
                 .description("출금 거절 - 포인트 환원")
                 .balanceAfter(user.getPoint())
                 .build();

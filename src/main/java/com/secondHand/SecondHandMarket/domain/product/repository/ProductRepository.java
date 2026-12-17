@@ -4,6 +4,7 @@ import com.secondHand.SecondHandMarket.domain.product.entity.Product;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
@@ -44,4 +45,23 @@ public interface ProductRepository extends JpaRepository<Product, Long> {
 
     // 내가 올린 판매글
     Page<Product> findBySellerIdAndIsDeletedFalse(Long sellerId, Pageable pageable);
+
+    // 조회수 1 증가 (JPQL 벌크 UPDATE)
+    //
+    // 엔티티 메서드(product.increaseViewCount()) + Dirty Checking 대신 이 쿼리를 쓰는 이유:
+    //   1. @Version(낙관적 락)을 올리지 않음
+    //      Dirty Checking으로 UPDATE하면 version도 +1 됨
+    //      → 구매자가 결제하는 도중 다른 사람이 상세 페이지를 조회하기만 해도 version이 바뀌어
+    //        createReady / confirmPayment 커밋 시 낙관적 락 충돌(PRODUCT_CONFLICT)이 발생했음
+    //        (최악의 경우 토스 승인은 끝났는데 DB 반영만 실패)
+    //      벌크 UPDATE는 version을 건드리지 않음 (Hibernate는 "UPDATE VERSIONED"일 때만 version 증가)
+    //   2. 원자적 증가
+    //      "읽고 +1 해서 저장"이 아니라 DB에서 view_count = view_count + 1 로 처리
+    //      → 동시 조회 시 조회수가 누락되는 lost update 없음
+    //   3. updatedAt(@LastModifiedDate)도 바뀌지 않음 → 조회는 "수정"이 아니므로 의도에 맞음
+    //
+    // 반환값: 실제 UPDATE된 행 수 (삭제된 상품이거나 없는 상품이면 0)
+    @Modifying
+    @Query("UPDATE Product p SET p.viewCount = p.viewCount + 1 WHERE p.id = :id AND p.isDeleted = false")
+    int increaseViewCount(@Param("id") Long id);
 }

@@ -42,10 +42,6 @@ public interface OrderRepository extends JpaRepository<Orders, Long> {
     """)
     List<Orders> findByStatus(@Param("status") OrderStatus status);
 
-    // 특정 상품 주문 여부 확인 (중복 구매 방지)
-    boolean existsByBuyerIdAndProductId(Long buyerId, Long productId);
-
-
     boolean existsByBuyerIdAndProductIdAndStatus(
             Long buyerId, Long productId, OrderStatus status);
 

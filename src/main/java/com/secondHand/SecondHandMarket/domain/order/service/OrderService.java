@@ -19,10 +19,8 @@ import com.secondHand.SecondHandMarket.domain.user.Repository.UserRepository;
 import com.secondHand.SecondHandMarket.domain.user.entity.User;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
-import jakarta.persistence.OptimisticLockException;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -45,57 +43,6 @@ public class OrderService {
     private final OrderStatusUpdater orderStatusUpdater;
 
     private final PointHistoryRepository pointHistoryRepository;
-
-    // 주문 + Mock 결제 생성 (트랜잭션 핵심)
-    @Transactional
-    public OrderResponse create(Long buyerId, OrderCreateRequest request) {
-
-        User buyer = userRepository.findById(buyerId)
-                .orElseThrow(() -> new CustomException(ErrorCode.USER_NOT_FOUND));
-
-        Product product = productRepository.findByIdWithImages(request.getProductId())
-                .orElseThrow(() -> new CustomException(ErrorCode.PRODUCT_NOT_FOUND));
-
-        // 1. 본인 상품 구매 방지
-        if (product.getSeller().getId().equals(buyerId)) {
-            throw new CustomException(ErrorCode.CANNOT_BUY_OWN_PRODUCT);
-        }
-
-        // 2. 판매 중인 상품인지 확인
-        if (product.getStatus() != ProductStatus.SALE) {
-            throw new CustomException(ErrorCode.PRODUCT_ALREADY_SOLD);
-        }
-
-        // 3. 중복 구매 방지
-        if (orderRepository.existsByBuyerIdAndProductId(buyerId, product.getId())) {
-            throw new CustomException(ErrorCode.ALREADY_PURCHASED);
-        }
-
-        // 4. 주문 생성
-        Orders order = Orders.builder()
-                .buyer(buyer)
-                .product(product)
-                .totalPrice(product.getPrice())  // 구매 시점 가격 스냅샷
-                .build();
-        orderRepository.save(order);
-
-        // 5. Mock 결제 처리
-        Payment payment = Payment.builder()
-                .order(order)
-                .paymentKey("MOCK_" + UUID.randomUUID())
-                .amount(product.getPrice())
-                .build();
-        payment.paid();
-        paymentRepository.save(payment);
-
-        // 6. 주문 상태 → PAID
-        order.paid();
-
-        // 7. 상품 상태 → SOLD (Dirty Checking으로 자동 UPDATE)
-        product.updateStatus(ProductStatus.SOLD);
-
-        return OrderResponse.from(order, payment);
-    }
 
     // 내 구매 내역
     public List<OrderResponse> getMyOrders(Long buyerId) {
@@ -234,13 +181,17 @@ public class OrderService {
                 .build();
         paymentRepository.save(payment);
 
-        //  상품 상태 RESERVED로 변경 — 여기서 @Version 충돌 발생 가능
-        try {
-            product.updateStatus(ProductStatus.RESERVED);
-        } catch (OptimisticLockException | ObjectOptimisticLockingFailureException e) {
-            // 동시에 다른 사람이 먼저 RESERVED로 바꿨을 때
-            throw new CustomException(ErrorCode.PRODUCT_CONFLICT);
-        }
+        // 상품 상태 RESERVED로 변경 (Dirty Checking)
+        //
+        // 동시 구매 방지 원리 (Product의 @Version 낙관적 락):
+        //   UPDATE product SET status='RESERVED', version=N+1 WHERE id=? AND version=N
+        //   여러 명이 동시에 예약을 시도하면 먼저 커밋한 1명만 성공하고,
+        //   나머지는 커밋(flush) 시점에 ObjectOptimisticLockingFailureException이 발생
+        //   → GlobalExceptionHandler.handleOptimisticLock()이 409 PRODUCT_CONFLICT로 변환
+        //
+        // 이전에는 이 호출을 try/catch로 감쌌지만, version 충돌은 updateStatus() 호출 시점이 아니라
+        // 트랜잭션 커밋(flush) 시점에 발생하므로 catch 블록은 절대 실행되지 않는 코드였음 → 제거
+        product.updateStatus(ProductStatus.RESERVED);
 
         return OrderResponse.from(order, payment);
     }

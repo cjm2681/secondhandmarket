@@ -47,9 +47,8 @@ public class Board extends BaseEntity {
         this.content = content;
     }
 
-    public void increaseViewCount() {
-        this.viewCount++;
-    }
+    // 조회수 증가는 BoardRepository.increaseViewCount()(JPQL 벌크 UPDATE)로 처리
+    //   "읽고 +1 해서 저장" 방식은 동시 조회 시 조회수가 누락될 수 있음
 
     public void delete() {
         this.isDeleted = true;

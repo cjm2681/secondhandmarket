@@ -12,6 +12,7 @@ import com.secondHand.SecondHandMarket.domain.user.Repository.UserRepository;
 import com.secondHand.SecondHandMarket.domain.user.entity.User;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
+import com.secondHand.SecondHandMarket.global.util.ClientIpResolver;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
@@ -66,9 +67,6 @@ public class BoardService {
     @Transactional
     public BoardResponse getDetail(Long boardId,
                                    HttpServletRequest request) {
-        Board board = boardRepository.findByIdWithUser(boardId)
-                .orElseThrow(() -> new CustomException(ErrorCode.BOARD_NOT_FOUND));
-
 
         String viewer = getViewerIdentifier(request);
 
@@ -80,10 +78,21 @@ public class BoardService {
         //   Redis는 서버 바깥의 공용 저장소 → 다중 서버 환경에서도 일관 동작
         String key = "VIEW:BOARD:" + boardId + ":" + viewer;
 
-        if (!Boolean.TRUE.equals(redisTemplate.hasKey(key))) {
-            board.increaseViewCount(); // Dirty Checking → 트랜잭션 커밋 시 자동 UPDATE
-            redisTemplate.opsForValue().set(key, "1", 1L, TimeUnit.HOURS);
+        // setIfAbsent (Redis SET NX EX): "키가 없을 때만 저장"을 원자적으로 처리
+        //   이전 방식(hasKey → set)은 동시 요청 시 둘 다 "첫 조회"로 판단될 수 있었음
+        Boolean firstView = redisTemplate.opsForValue()
+                .setIfAbsent(key, "1", 1L, TimeUnit.HOURS);
+
+        if (Boolean.TRUE.equals(firstView)) {
+            // JPQL 벌크 UPDATE: DB에서 view_count + 1 → 동시 조회 시 누락 없음, updatedAt도 그대로
+            boardRepository.increaseViewCount(boardId);
         }
+
+        // 게시글 조회는 조회수 증가 "이후"에 수행
+        // (벌크 UPDATE는 1차 캐시를 거치지 않으므로, 먼저 조회하면 증가 전 값이 응답에 담김)
+        Board board = boardRepository.findByIdWithUser(boardId)
+                .orElseThrow(() -> new CustomException(ErrorCode.BOARD_NOT_FOUND));
+
         List<Comment> comments = commentRepository.findByBoardIdWithChildren(boardId);
         return BoardResponse.from(board, comments);
     }
@@ -101,13 +110,9 @@ public class BoardService {
             return "USER:" + userId;
         }
 
-        // X-Forwarded-For: 프록시/로드밸런서 환경에서 실제 클라이언트 IP 추출
-        // 없으면 직접 연결된 IP 사용
-        String ip = request.getHeader("X-Forwarded-For");
-        if (ip == null || ip.isBlank()) {
-            ip = request.getRemoteAddr();
-        }
-        return "IP:" + ip;
+        // 비로그인: nginx가 덮어쓰는 X-Real-IP 기준으로 실제 클라이언트 IP 추출
+        //   (X-Forwarded-For는 조작 가능/전원 동일 IP 문제가 있었음 — ClientIpResolver 주석 참고)
+        return "IP:" + ClientIpResolver.resolve(request);
     }
 
     // 게시글 수정

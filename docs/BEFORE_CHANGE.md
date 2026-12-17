@@ -1,0 +1,375 @@
+# 수정 예정 사항 (BEFORE_CHANGE)
+
+> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 5회 반영)
+> 범위: 백엔드 전체 (프론트엔드는 이후 별도 진행 — 맨 아래 "프론트 후속 작업" 참고)
+> 진행 방식: 그룹 1 → 2 → 3 → 4 순서로 수정하고, 그룹마다 테스트를 실행한 뒤 결과를 보고한다.
+> 결정 사항: PAID 주문 취소 시 **토스 결제취소 API를 호출해 실제로 환불**한다.
+
+각 항목은 **문제 → 발생 시나리오 → 수정 방향** 순서로 적었다. 크로스체크로 추가·변경된 내용에는 `[개정]` 표시를 붙였다.
+
+## 공통 설계 원칙 [개정]
+1. **DB 락과 외부 API(토스) 호출을 겹치지 않는다.**
+   - 짧은 트랜잭션에서 상태를 검증하고 중간 상태(CONFIRMING / CANCELLING)로 바꾼 뒤 커밋한다.
+   - 토스 호출은 트랜잭션 밖에서 한다.
+   - 결과는 다시 짧은 트랜잭션으로 반영한다.
+2. **상태 전이는 조건부로 한다.**
+   - READY → CONFIRMING, READY → CANCELLED(만료) 같은 전이는 `UPDATE ... WHERE id = ? AND status = 'READY'`로 처리한다.
+   - 영향 받은 row가 0이면 다른 쪽이 먼저 처리한 것이므로 아무것도 하지 않는다.
+   - 이유: `Orders`에는 `@Version`이 없어서 엔티티 저장 방식이면 오래된 상태로 덮어쓰게 된다.
+   - [개정3] **벌크 UPDATE는 `@LastModifiedDate`가 동작하지 않는다**(영속성 컨텍스트를 거치지 않음). 배치는 "N분 지난 CONFIRMING/CANCELLING"을 `updatedAt` 기준으로 판단하므로, **조건부 UPDATE 쿼리에 `o.updatedAt = :now`를 직접 넣는다.** 별도 `statusChangedAt` 컬럼은 두지 않는다. `Orders`는 상태 외에 나중에 바뀌는 필드가 없어서 `updatedAt`이 곧 상태 변경 시각이다.
+     - 넣지 않으면 생기는 일: 13:00 생성 → 13:20 CONFIRMING 전환(`updatedAt`은 13:00 그대로) → 배치가 "20분 지난 CONFIRMING"으로 보고, 토스 승인이 진행 중인데 끼어든다.
+   - [개정4] `:now`는 DB의 `NOW()`가 아니라 **Java에서 `LocalDateTime.now()`로 넘긴다.** `@LastModifiedDate`도 Java 시간을 쓰므로 기준이 같아야 한다. 지금은 백엔드와 MySQL 컨테이너가 둘 다 `TZ=Asia/Seoul`이지만, 한쪽만 바뀌면 "N분 경과" 판단이 어긋난다.
+   - 같은 트랜잭션에서 벌크 UPDATE 뒤에 엔티티를 다시 읽는 경우에는 `@Modifying(clearAutomatically = true)`도 함께 쓴다. 그래야 오래된 1차 캐시 값을 읽지 않는다.
+3. **중간 상태에는 반드시 복구 배치가 있다.**
+   - CONFIRMING: 기존에 있음.
+   - CANCELLING: 신규.
+   - 배치와 웹훅은 토스 조회 API 결과만 믿는다.
+4. **결제 실패 처리는 `Orders.failPayment()` 하나로 모은다.**
+   - 승인 실패 되돌리기, 웹훅 ABORTED/EXPIRED, 배치 실패 처리가 모두 이 메서드를 쓴다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 그룹 1. 결제 · 주문 · 포인트 (돈이 걸린 보안/버그 — 최우선)
+
+### 1-1. 레거시 Mock 결제 API로 무료 구매 가능 🔴
+- **문제**: `POST /api/orders`(`OrderService.create`)는 결제 없이 바로 PAID와 SOLD로 바꾼다.
+- **시나리오**: 이 API를 직접 호출 → 결제 없이 판매 완료 → 구매 확정 → 판매자 포인트 적립 → 출금 신청으로 실제 돈이 나간다.
+- **수정**: 프론트에서 이미 주석 처리되어 쓰이지 않으므로 `OrderController.create`, `OrderService.create`, `OrderRepository.existsByBuyerIdAndProductId`를 삭제한다.
+
+### 1-2. 웹훅 위조로 결제 완료 처리 가능 🔴
+- **문제**: `/api/webhook/toss`는 permitAll이고, payload의 `status`를 그대로 믿는다. `data`가 없으면 NPE가 난다.
+- **시나리오**: CONFIRMING 주문에 `{"eventType":"PAYMENT_STATUS_CHANGED","data":{"orderId":"ORDER-...","status":"DONE"}}`를 보내면 결제 없이 PAID와 SOLD가 된다.
+- **수정**:
+  - 웹훅은 "상태가 바뀌었다는 알림"으로만 쓴다. orderId로 **토스 조회 API를 다시 호출**해서 나온 실제 상태로 처리한다.
+  - 처리 로직은 서비스(`PaymentResultHandler`)로 옮겨 배치와 같은 코드를 쓰게 한다.
+  - [개정] 토스 재조회가 실패하거나(UNKNOWN) 처리 중 예외가 나도 **항상 200을 반환**한다(토스의 무한 재전송 방지). 복구는 배치가 맡는다.
+
+### 1-3. 취소된 주문도 결제 승인 가능 🔴
+- **문제**: `confirmPayment`는 주문이 PAID인지만 확인한다.
+- **시나리오**: 주문 취소(상품이 SALE로 돌아가 다른 사람이 구매 중) → 이전 결제창의 성공 콜백이 늦게 도착 → 토스 승인 + SOLD → **이중 판매**.
+- **수정**:
+  - PAID면 지금처럼 성공을 반환한다.
+  - READY → CONFIRMING 전환은 **조건부 UPDATE**로 한다(공통 원칙 2). 실패하면 새 에러코드 `ORDER_INVALID_STATUS`를 던진다.
+  - 그 외 상태(CANCELLED, CONFIRMED 등)도 `ORDER_INVALID_STATUS`로 거부한다.
+  - [개정3] 이미 **CONFIRMING**인 주문에 승인 요청이 또 오면(더블클릭, 새로고침) `PAYMENT_IN_PROGRESS`(409, "결제 처리 중입니다")를 반환한다. "잘못된 상태"가 아니라 "처리 중"이라는 의미가 드러나게 하기 위해서다. (결과 불명일 때도 같은 409 — 2-13 참고)
+
+### 1-4. 토스 승인 실패 처리 🔴 [개정]
+- **문제**: 토스 승인이 실패해도 되돌리는 코드가 없어서, 주문은 CONFIRMING, 상품은 RESERVED로 잠긴다.
+- **주의(크로스체크)**: 4xx를 모두 "실패"로 보면 안 된다. 같은 결제에 승인 요청이 두 번 가면 두 번째 응답은 `ALREADY_PROCESSED_PAYMENT` 계열 4xx인데, **실제로는 결제가 성공한 상태**다. 이걸 실패로 처리하면 돈은 빠졌는데 주문이 취소되고 상품이 재판매된다.
+- **수정**:
+  - 승인 요청이 **어떤 이유로든** 실패하면(4xx/5xx/타임아웃) 바로 실패 처리하지 않는다. **토스 조회 API로 실제 상태를 다시 확인**한 뒤 처리한다.
+    - `DONE` → PAID/SOLD(성공 처리)
+    - `ABORTED`/`EXPIRED`/`CANCELED` → `failPayment()`(CANCELLED, 상품 SALE)
+    - 그 외 또는 조회 실패 → CONFIRMING으로 두고 배치에 맡긴다.
+  - 조회 결과가 명확한 실패일 때만 되돌린다. 되돌리는 작업은 `OrderStatusUpdater`(REQUIRES_NEW)가 조건부로 처리한다.
+  - **승인 전 결제의 조회 응답(404인지, `IN_PROGRESS`/`READY` 등 상태값인지)은 추측으로 정하지 않는다.** 구현 전에 토스 테스트 키로 실제 응답을 확인하고, 그 결과를 CHANGELOG에 남긴다. "N분 경과 + 특정 응답이면 실패" 규칙도 실측한 뒤에 정한다.
+
+### 1-5. 결제 실패 복구 코드가 항상 예외로 실패 🔴
+- **문제**: `Orders.cancel()`은 PAID/READY만 허용하는데, 웹훅과 배치는 **CONFIRMING** 주문에 `cancel()`을 호출한다.
+- **시나리오**: 토스 결과가 ABORTED/EXPIRED → `ORDER_CANNOT_CANCEL` 예외 → 웹훅은 500(토스 계속 재전송), 배치는 매번 실패 → 주문과 상품이 잠긴 채 남는다.
+- **수정**:
+  - `Orders.failPayment()`(CONFIRMING → CANCELLED)를 추가하고, 1-4·웹훅·배치가 모두 이 메서드만 쓴다(공통 원칙 4).
+  - 결제 상태는 `REFUNDED` 대신 `CANCELLED`로 둔다(그동안 쓰이지 않던 enum 값을 사용).
+
+### 1-6. 배치 복구 시 paymentKey가 빈 문자열로 저장됨 🟠
+- **문제**: `payment.confirm(payment.getPaymentKey())`를 호출하는데 저장된 값이 `""`다. 상태 파싱도 문자열 `indexOf`로 한다.
+- **시나리오**: 복구된 주문은 paymentKey가 없어서 나중에 환불(취소 API)이 불가능하다.
+- **수정**:
+  - 토스 조회 응답에서 `status`와 `paymentKey`를 함께 받는다(`TossPaymentInfo` record).
+  - [개정3] `TossPaymentInfo`에 **`totalAmount`**도 받는다. 웹훅과 배치가 DONE으로 복구하기 전에 `order.totalPrice`와 같은지 검증하고, 다르면 처리하지 않고 `log.error`로 관리자 확인 대상으로 남긴다. 복구 경로는 사람이 보지 않는 곳이라 방어 코드를 둔다.
+  - [개정] JSON 파싱은 **`TossPaymentService` 안에서 자체 생성한 Jackson 3 `JsonMapper` 인스턴스**를 쓴다. `RedisConfig`의 Jackson2 `ObjectMapper` 빈은 주입받지 않는다(그룹 3에서 그 빈을 삭제해도 영향이 없게).
+
+### 1-7. PAID 주문 취소 시 실제 환불이 되지 않음 🔴 [개정]
+- **문제**: `cancel()`은 DB 상태만 REFUNDED로 바꾸고 토스에는 아무 요청도 보내지 않는다. READY 취소도 결제를 REFUNDED로 기록한다.
+- **수정 (공통 원칙 1을 따름 — 락을 잡은 채 토스를 호출하지 않는다)**:
+  1. 짧은 트랜잭션: 주문을 락으로 잡고 상태를 검증한다. PAID면 `CANCELLING`으로 바꾸고 커밋한다(락 해제).
+  2. 트랜잭션 밖: 토스 취소 API(`POST /v1/payments/{paymentKey}/cancel`)를 호출한다. **`Idempotency-Key` 헤더**(주문별 고정값)를 붙여서, 재시도해도 이중 취소가 되지 않게 한다.
+     - [개정4] 멱등키는 보통 "같은 키로 다시 요청하면 **첫 요청의 응답을 그대로** 돌려주는" 방식이다. 그렇다면 첫 요청이 실패로 기록된 경우 같은 키로 재시도해도 같은 실패만 돌아온다. 재시도가 의미 있는 건 타임아웃처럼 응답을 못 받은 경우뿐이다.
+     - **구현 전에 토스 공식 문서로 멱등키의 동작(키 유효기간, 첫 요청이 처리 중일 때의 응답 등)을 확인**하고 CHANGELOG에 남긴다.
+  3. 짧은 트랜잭션:
+     - 토스 취소 성공 → 주문 CANCELLED, 결제 REFUNDED, 상품 SALE.
+     - [개정3] **취소 요청이 어떤 이유로든 실패하면(4xx/5xx/타임아웃) 바로 판단하지 않고 토스 조회로 확인한다.** 1-4와 같은 규칙이다. 토스 취소 API도 `ALREADY_CANCELED_PAYMENT` 같은 4xx가 실제로는 성공인 경우가 있다(재시도했는데 첫 요청이 이미 성공한 경우). 이걸 실패로 보고 PAID로 되돌리면 **환불은 됐는데 주문은 결제 완료 상태**로 남는다.
+       - 조회 결과 `CANCELED` → 완료 처리(위와 동일)
+       - 조회 결과 `DONE` → PAID로 되돌리고 에러(`PAYMENT_CANCEL_FAILED`)를 반환 (1-17 배치도 같은 규칙)
+       - 판단 불가(조회 실패 등) → CANCELLING 유지 후 1-17 배치에 맡기고, 사용자에게는 "환불 처리 중"으로 응답
+- READY 취소(결제 전)는 토스를 호출할 필요가 없다. 주문·결제를 CANCELLED, 상품을 SALE로 바꾼다(조건부 UPDATE).
+- `OrderStatus`에 `CANCELLING`이 추가된다. `orders.status`는 `VARCHAR(20)`으로 명시되어 있어 DB 변경은 필요 없다.
+
+### 1-8. 자동 구매확정 시 판매자 포인트가 적립되지 않음 🔴
+- **문제**: `autoConfirmOrders`는 상태만 CONFIRMED로 바꾸고 포인트 적립과 `PointHistory` 기록을 하지 않는다. 기준 시간도 결제일이 아니라 주문 생성일이다.
+- **시나리오**: 구매자가 확정을 누르지 않아 7일 뒤 자동 확정되면 판매자는 대금을 영영 받지 못한다.
+- **수정**:
+  - 정산 로직을 `PointService.earnSaleProceeds(order)`로 추출해서 수동/자동 확정이 같은 로직을 쓰게 한다.
+  - 기준을 `Payment.paidAt`으로 바꾼다.
+  - 주문 건마다 별도 트랜잭션으로 처리한다(1-17 참고).
+  - 기존 피해 데이터는 1-18에서 보정한다.
+
+### 1-9. 동시 요청 시 포인트 이중 적립 / 잔액 초과 출금 🔴 [개정]
+- **문제**: 주문, 회원 포인트, 출금 신청에 락이 없다.
+- **시나리오**:
+  - 구매 확정을 두 번 누름 → 포인트 2번 적립.
+  - 출금 신청을 동시에 2번 → 잔액 검사 우회.
+  - [개정] **판매자의 구매 확정 적립과 출금 신청이 동시에** 일어남 → `user.point` lost update.
+  - 출금 승인/거절이 동시에 들어옴 → 이중 처리.
+- **수정**: `@Lock(PESSIMISTIC_WRITE)` 조회 메서드를 추가한다.
+  - `OrderRepository.findByIdForUpdate`: 구매 확정, 취소 1단계
+  - `UserRepository.findByIdForUpdate`: **포인트가 바뀌는 모든 곳** — 구매 확정 시 **판매자**, 자동 확정 시 판매자, 출금 신청, 출금 거절 환원
+  - `WithdrawalRepository.findByIdForUpdate`: 승인, 거절
+  - 락을 거는 구간에서는 토스를 호출하지 않는다(공통 원칙 1).
+  - [개정3] **락 순서 통일(데드락 방지)**: 항상 `주문 또는 출금 신청 → User` 순서로 잠근다. User는 항상 마지막에 잠그고, 한 트랜잭션에서 User를 두 명 이상 잠그지 않는다.
+  - 이중 적립은 DB에서도 한 번 더 막는다(1-18의 유니크 제약).
+
+### 1-10. 결제창을 닫으면 상품이 영원히 "예약중" 🔴 [개정]
+- **문제**: READY 주문에 만료 처리가 없다. 같은 구매자가 다시 시도해도 `PRODUCT_ALREADY_SOLD`로 막힌다.
+- **수정**:
+  - 배치 `expireReadyOrders`: 30분 지난 READY 주문을 CANCELLED, 상품을 SALE로 바꾼다.
+  - [개정] **만료는 반드시 조건부 UPDATE로 처리한다**(`WHERE status = 'READY'`). 영향 받은 row가 있을 때만 결제 CANCELLED, 상품 SALE로 바꾼다.
+    - 막으려는 경쟁 상황: 배치가 READY 주문을 읽음 → 그 사이 사용자가 `confirmPayment`로 CONFIRMING 커밋 → 토스 승인 → 배치가 읽어 둔 오래된 상태로 CANCELLED를 덮어씀 → **결제는 됐는데 주문 취소 + 상품 재판매**.
+    - 조건부 UPDATE를 쓰면 결제 쪽이 항상 이긴다.
+  - `createReady`: 상품이 RESERVED라도 **본인의 READY 주문 때문이면** 기존 주문을 조건부로 정리하고 다시 진행한다.
+
+### 1-11. 판매자가 상품 상태를 되돌려 이중 판매 가능 🔴
+- **문제**: `PATCH /api/products/{id}/status`는 "SOLD로 변경"만 막는다. SOLD → SALE, 진행 중인 주문이 있을 때 RESERVED → SALE이 가능하다. 삭제도 마찬가지다.
+- **수정**: SOLD 상품은 상태를 바꿀 수 없게 한다. READY/CONFIRMING/PAID/CANCELLING 주문이 있으면 상태 변경과 삭제를 막는다(새 에러코드 `PRODUCT_HAS_ACTIVE_ORDER`).
+
+### 1-12. 상품 조회만 해도 결제가 실패할 수 있음 🟠
+- **문제**: 조회수 증가가 Dirty Checking 방식이라 `@Version`도 올라간다.
+- **시나리오**: 결제 진행 중에 다른 사람이 조회 → version 충돌 → 토스 승인은 끝났는데 DB 반영 실패. `createReady`도 "다른 사용자가 먼저 구매"로 잘못 실패한다. 동시 조회 시 조회수 누락도 생긴다.
+- **수정**:
+  - 벌크 쿼리 `UPDATE Product p SET p.viewCount = p.viewCount + 1`로 바꾼다(version은 그대로, 원자적 증가).
+  - Redis 중복 체크는 `setIfAbsent` 한 번으로 처리한다.
+  - 게시판 조회수도 같은 방식으로 바꾼다.
+- [개정4·신규 발견] **비로그인 조회수 중복 방지가 실제로는 동작하지 않는다.**
+  - 서버 nginx `/api/` 블록에는 `proxy_set_header X-Real-IP $remote_addr;`만 있고 `X-Forwarded-For` 설정은 없다(Desktop이 서버 nginx.conf에서 확인한 내용이다. nginx.conf는 저장소에 없어서 Claude Code가 직접 확인하지는 못했다).
+  - 그런데 `getViewerIdentifier`(`ProductService`, `BoardService`)는 `X-Forwarded-For`를 먼저 읽고, 없으면 `getRemoteAddr()`를 쓴다. 그래서 두 가지 문제가 생긴다.
+    - 정상 요청에는 이 헤더가 없다 → `getRemoteAddr()`가 nginx(컨테이너) IP를 돌려준다 → **비로그인 사용자 전원이 같은 사람**으로 잡혀 1시간에 조회수가 1만 오른다.
+    - nginx는 클라이언트가 보낸 `X-Forwarded-For`를 그대로 넘긴다 → 값을 바꿔가며 보내면 **조회수를 무한히 올릴 수 있다**.
+  - **수정**: 백엔드는 **`X-Real-IP`**를 읽는다. nginx가 `proxy_set_header`로 이 값을 매번 `$remote_addr`로 덮어쓰므로 클라이언트가 조작할 수 없고, **서버 nginx 설정을 바꾸지 않아도 된다**. 헤더가 없으면(로컬 개발 환경) `getRemoteAddr()`를 쓴다.
+    - 대안으로 Desktop이 제안한 `proxy_set_header X-Forwarded-For $remote_addr;`(덮어쓰기)도 된다. 다만 서버 설정을 바꿔야 해서, 이미 덮어쓰기가 되어 있는 `X-Real-IP`를 쓰는 쪽을 택한다.
+    - 두 서비스에 중복된 IP 추출 로직은 `global/util/ClientIpResolver` 하나로 모은다. 2-12 로그인 제한도 같은 값을 쓴다.
+  - nginx 앞에 또 다른 프록시(CDN, 로드밸런서)가 생기면 `$remote_addr`가 그 프록시 IP가 되므로 다시 확인해야 한다 → "배포 시 주의"에 기록한다.
+
+### 1-13. 포인트 내역 API가 엔티티를 그대로 반환 🔴
+- **문제**: `GET /api/point/history`가 `List<PointHistory>` 엔티티를 그대로 내보낸다.
+- **시나리오**: 연관된 User가 직렬화되면 비밀번호 해시와 이메일이 노출되거나, 프록시 직렬화 오류(500)가 난다.
+- **수정**: `PointHistoryResponse` DTO(`id, amount, type, description, balanceAfter, createdAt`)를 만든다. 프론트 `PointPage.jsx`가 쓰는 필드명을 유지한다.
+
+### 1-14. 포인트 관련 자잘한 오류 🟡
+- 출금 거절 환원이 `PointType.EARN`으로 기록된다 → `REFUND`로 바꾼다. (이 버그 때문에 1-18 보정 SQL에서 EARN 합계를 그대로 쓰면 안 된다.)
+- `WithdrawalRequest.amount`가 원시 타입 `int`라 `@NotNull`이 의미가 없다 → `Integer`로 바꾼다.
+- `PointService`에 클래스 단위 `@Transactional(readOnly = true)`를 추가한다.
+
+### 1-15. 동작하지 않는 낙관적 락 try/catch 🟡
+- `createReady`의 try/catch는 실행되지 않는 코드다(version 충돌은 커밋 시점에 발생). 제거하고, `GlobalExceptionHandler`가 409로 처리한다는 주석을 남긴다.
+
+### 1-16. 토스 HTTP 클라이언트에 타임아웃 없음 🟠
+- 호출마다 `HttpClient`를 새로 만들고 타임아웃이 없다 → 공용 인스턴스 하나에 연결 5초, 요청 30초 타임아웃을 설정한다. 인증 헤더 생성을 공통 메서드로 뺀다.
+
+### 1-17. [개정·신규] 배치 트랜잭션을 건별로 분리 + 멈춘 CANCELLING 복구 🔴
+- **문제**:
+  - `syncConfirmingOrders`와 `autoConfirmOrders`는 메서드 전체가 `@Transactional` 하나로 묶여 있다.
+  - `syncConfirmingOrders`는 토스 호출 동안 트랜잭션을 계속 열어 둔다. 한 건에서 JPA 예외가 나면 트랜잭션이 rollback-only가 되어 **정상 처리된 다른 건까지 같이 롤백**된다.
+- **수정**:
+  - 스케줄러 메서드에서 `@Transactional`을 **제거**한다. 남겨두면 안쪽 메서드가 바깥 트랜잭션에 합류해서 분리 효과가 사라진다.
+  - 대상 ID 목록만 조회한 뒤, 건마다 별도 빈의 `@Transactional` 메서드(또는 REQUIRES_NEW)를 호출한다. 토스 조회는 트랜잭션 밖에서 한다.
+  - 한 건이 실패하면 로그만 남기고 다음 건을 진행한다.
+- **[신규] 멈춘 CANCELLING 복구 배치**: CANCELLING도 CONFIRMING처럼 중간에 멈출 수 있다(토스 취소는 성공했는데 DB 반영 실패, 응답이 애매한 경우 등). 일정 시간(예: 10분)이 지난 CANCELLING 주문은 토스 조회로 확인한다.
+  - `CANCELED` → CANCELLED / REFUNDED / 상품 SALE
+  - (CONFIRMING 복구에서 `DONE`으로 처리할 때는 1-6의 금액 검증을 거친다.)
+  - [개정4] 아직 `DONE` → **1-7과 같은 규칙으로 PAID로 되돌리고 `log.error`**(관리자 확인 대상)로 남긴다. 자동 재시도는 하지 않는다(멱등키는 첫 응답을 반복할 수 있어 재시도해도 결과가 바뀌지 않고, 무한 재시도 위험도 있다).
+    - 사용자에게는 "취소가 처리되지 않았다"는 결과가 되므로, 관리자가 로그로 확인할 수 있어야 한다.
+  - 판단 불가 → `log.error`로 관리자 확인 대상으로 남긴다.
+
+### 1-18. [개정·신규] 기존 자동확정 건 포인트 보정 + 이중 적립 DB 방어 🟠
+- **배경**: 포인트 기능 커밋 77ad0ad(2026-08-22) 이후 자동확정 배치가 매일 돌았다. 그동안 7일 넘게 PAID로 둔 주문이 있었다면 **포인트 없이 CONFIRMED된 주문**이 존재할 수 있다.
+- **어려운 점**:
+  - `PointHistory`에 주문 ID가 없고 description에 상품 제목만 있다.
+  - 출금 거절 환원도 `EARN` 타입으로 기록되어 있다(1-14 버그).
+- **수정**:
+  1. `PointHistory`에 `order_id`(nullable, FK) 컬럼을 추가한다. 앞으로 판매 정산 적립에는 주문 ID를 기록한다.
+  2. `(order_id, type)` **유니크 제약**을 추가한다. 락이 빠지는 경로가 있어도 DB가 이중 적립을 막는다. MySQL 유니크 제약은 NULL 중복을 허용하므로 출금·환원 기록(`order_id` NULL)과는 충돌하지 않는다.
+     - `ddl-auto: update`는 기존 테이블에 유니크 제약을 확실히 추가해 주지 않으므로, **운영 DB에서 실행할 DDL을 따로 작성**한다.
+     - [개정3] 엔티티에도 `@Table(uniqueConstraints = @UniqueConstraint(columnNames = {"order_id", "type"}))`를 붙인다. 그래야 로컬/H2(`create-drop`)에서도 같은 제약이 생겨 로컬 테스트가 운영과 같아진다.
+  3. 보정 대상을 찾는 **조회 SQL**을 작성한다.
+     - CONFIRMED 주문 중, 같은 판매자의 `type = 'EARN' AND description LIKE '판매 정산%'` 내역(거절 환원 제외)에 해당 상품 제목·금액이 없는 건을 찾는다.
+  4. 보정 INSERT/UPDATE SQL도 함께 작성한다. **운영 DB에는 직접 실행하지 않고**, 조회 결과를 먼저 보여드린 뒤 확인을 받는다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 그룹 2. 인증 · 채팅 보안
+
+### 2-1. Refresh Token을 Access Token처럼 사용 가능 🔴 [개정]
+- **문제**: `JwtFilter`는 서명만 확인하고, role 클레임이 없는 Refresh Token도 인증 처리한다(`ROLE_null`).
+- **시나리오**: 7일짜리 Refresh Token을 `Authorization: Bearer`에 넣으면 15분 만료 정책을 우회한다.
+- **수정**:
+  - 토큰을 만들 때 `type` 클레임(`access` / `refresh`)을 넣는다. `JwtFilter`와 `StompAuthInterceptor`는 `type = access`만 허용하고, `reissue`는 `type = refresh`만 허용한다.
+  - **배포 전환 호환 처리**:
+    - 배포 전에 발급된 토큰에는 `type`이 없다. 바로 거부하면 배포 직후 전체 사용자가 401을 받는다.
+    - 그래서 "type이 없으면 role이 있으면 access로 본다"는 호환 처리를 `JwtFilter`와 `StompAuthInterceptor` **둘 다**에 둔다.
+    - `reissue`는 Redis에 저장된 값과 비교하므로 type이 없는 기존 Refresh Token도 그대로 허용한다.
+  - **호환 코드 제거 시점**: 이번 배포 후 **7일(Refresh Token 최대 수명)이 지난 다음 배포**에서 제거한다. 코드에 `// TODO(제거 예정)` 주석과 이 문서의 날짜를 함께 남긴다.
+
+### 2-2. JwtFilter 에러 응답 형식 불일치 🟡
+- 위조된 토큰에도 "만료" 메시지를 보내고, 형식도 `ApiResponse`가 아니다 → ErrorCode에 맞는 메시지를 `{"success":false,"message":...}`로 보낸다. 401은 유지한다(프론트 재발급 흐름 유지).
+
+### 2-3. 남의 채팅방 도청 가능 / 토큰 없이 연결 가능 🔴 [개정]
+- **문제**: STOMP CONNECT에 토큰이 없어도 연결된다. SUBSCRIBE에 권한 검사가 없다.
+- **시나리오**: 아무나 `/sub/chat/{roomId}`를 구독해서 남의 대화를 실시간으로 볼 수 있다. 토큰 없이 연결해 메시지를 보내면 principal이 null이라 NPE가 난다.
+- **수정**:
+  - 토큰이 없으면 CONNECT를 거부한다.
+  - SUBSCRIBE 시 roomId의 참여자인지 검사한다.
+  - `@Component` + `@Bean` 중복 등록 구조를 정리한다.
+- **확인 결과**: SEND(`/pub/chat/{roomId}`)는 `ChatService.sendMessage`에 **이미 참여자 검사가 있다**(구매자/판매자가 아니면 `CHAT_ROOM_FORBIDDEN`). principal null 문제는 위의 "CONNECT 시 토큰 필수"로 해결된다.
+
+### 2-4. 채팅 API 검증 누락 🟠
+- `PATCH /api/chat/rooms/{id}/read`에 참여자 검사를 추가한다.
+- 빈 메시지/null 메시지는 무시하고 길이를 제한한다(지금은 NOT NULL 위반 예외).
+- 삭제된 상품에는 채팅방을 만들 수 없게 한다.
+
+### 2-5. 정지된 회원이 계속 토큰 재발급 가능 🟠
+- `reissue`에서 BANNED면 거부한다. 정지하면 Redis의 Refresh Token을 즉시 삭제한다.
+
+### 2-6. 인증코드 무차별 대입으로 계정 탈취 가능 🔴
+- **문제**: 6자리 코드에 시도 횟수 제한이 없고(재설정 코드는 틀려도 10분 유지), 재발송 제한이 없다. `new Random()`을 쓴다. `MailException`은 잡지 않는다.
+- **수정**:
+  - Redis에 실패 횟수를 저장하고 5회 실패하면 코드를 폐기한다(`VERIFICATION_ATTEMPTS_EXCEEDED`).
+  - 재발송 쿨다운 60초(`EMAIL_SEND_TOO_FREQUENT`).
+  - `SecureRandom`을 쓴다.
+  - `MailException`도 `EMAIL_SEND_FAILED`로 처리한다.
+  - 비밀번호를 재설정하거나 변경하면 Refresh Token을 삭제한다.
+
+### 2-7. 다른 회원의 이메일·포인트 조회 가능 🟠
+- `GET /api/users/{userId}`는 공개용 DTO(`id, nickname, createdAt`)만 반환하게 한다(프론트에서 쓰지 않음).
+
+### 2-8. Clickjacking 방어 비활성화 🟡
+- `X-Frame-Options`를 전역 disable에서 `sameOrigin`으로 바꾼다(H2 콘솔은 같은 출처라 계속 동작).
+
+### 2-9. 예외 처리 누락으로 500 + 형식 불일치 🟠
+- 업로드 용량 초과, JSON 파싱 오류, 헤더/파라미터 누락, 타입 불일치, DB 제약 위반 → 400/409 `ApiResponse.fail`.
+- 없는 경로 → 404.
+- 그 외 예상치 못한 예외 → 로그를 남기고 500으로 응답한다.
+
+### 2-13. [개정3·신규] 에러 응답에 기계가 읽을 수 있는 코드 추가 🟡
+- **문제**: 실패 응답이 `{success, message, data}`뿐이라, 프론트는 HTTP 상태코드와 한국어 메시지 외에는 에러 종류를 구분할 수 없다.
+  - 예: 결제 승인의 "확실한 실패"와 "결과 불명(처리 중)"을 구분해야 하는데(프론트 후속 작업 참고) 근거가 없다.
+- **수정**: `ApiResponse`의 실패 응답에 `code` 필드(ErrorCode 이름, 예: `"PAYMENT_CONFIRM_FAILED"`, `"PAYMENT_IN_PROGRESS"`)를 추가한다. 필드를 하나 더하는 것뿐이라 기존 프론트 코드는 깨지지 않는다. 결제 관련이라 **그룹 1과 함께 진행**한다.
+  - [개정4] `code`는 **모든 실패 응답에 빠짐없이** 넣는다. 대상: `CustomException` 핸들러, 낙관적 락 핸들러(`PRODUCT_CONFLICT`), 2-9의 새 핸들러들(`INVALID_INPUT`, `INTERNAL_SERVER_ERROR` 등 새 ErrorCode 추가), 2-2의 `JwtFilter` 직접 응답. 그래야 응답 형식이 하나로 통일된다.
+- 결제 승인 응답 규칙:
+  - 성공 → 200
+  - 확실한 실패(조회 결과 ABORTED/EXPIRED, 금액 불일치 등) → 400 + `code`
+  - [개정4] 결과 불명(CONFIRMING 유지) → **409** + `code: PAYMENT_IN_PROGRESS` (1-3의 중복 승인과 같은 상태코드로 통일)
+    - **202를 쓰면 안 되는 이유**: 2xx라서 axios가 성공으로 처리하고, 지금 `PaymentSuccessPage`는 `alert('결제가 완료되었습니다!')`를 띄운다. 백엔드를 먼저 배포하고 프론트는 나중에 고치므로, 그 사이에 처리 중인 결제를 "완료"로 안내하게 된다.
+    - 409로 하면 지금 프론트의 catch → `/payment/pending` 동작이 그대로 맞게 돌아가서, 프론트를 고치기 전에도 안전하다.
+
+### 2-10. 댓글 수정 검증 없음 🟡
+- `Map<String,String>` 대신 `CommentUpdateRequest`(`@NotBlank content`)를 쓴다. 요청 JSON은 그대로다.
+
+### 2-11. 삭제된 댓글에도 수정/삭제 버튼이 보임 (확인 후 수정) 🟡
+- `boolean isDeleted`가 JSON에 `deleted`로 나갈 가능성이 높다(프론트는 `isDeleted`를 읽음). 단위 테스트로 먼저 확인하고, 맞으면 `@JsonProperty("isDeleted")`를 붙인다.
+
+### 2-12. [개정·신규] 로그인 무차별 대입 제한 없음 🟡 (우선순위 낮음)
+- `/api/auth/login`에 시도 횟수 제한이 없다.
+- [개정3] **이메일 기준으로만 잠그면 악용된다.** 남의 이메일로 일부러 10번 틀려서 그 사람을 계속 로그인 못 하게 만들 수 있다. 그래서:
+  - 실패 횟수는 **"이메일 + IP" 조합**으로 센다(예: 10회 실패 → 해당 조합만 15분 차단). 공격자 IP만 막히고 본인은 다른 곳에서 로그인할 수 있다.
+  - [개정4] IP는 1-12에서 만드는 `ClientIpResolver`(nginx가 덮어쓰는 `X-Real-IP` 기준)를 쓴다. `X-Forwarded-For`는 조작될 수 있으므로 쓰지 않는다.
+  - 대안: 잠금 대신 실패할수록 응답을 늦추는 방식. 구현할 때 둘 중 하나로 정한다.
+  - 성공하면 카운터를 초기화한다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 그룹 3. 불필요한 코드 정리 (동작 변경 없음)
+- **쓰지 않는 import 제거**: `OrderController`(`org.h2.expression.Variable` — runtimeOnly 의존성), `Orders`, `User`, `SignupRequest`, `GlobalExceptionHandler`, `ErrorCode`, `ImageService`, `WebMvcConfig`.
+- **주석 처리된 레거시 코드 삭제**: `ImageService` 로컬 디스크 구현, `WebMvcConfig.addResourceHandlers`, `OrderService` 테스트용 강제 예외 블록.
+- **CORS 이중 설정 제거**: `WebMvcConfig.addCorsMappings`를 제거하고 `SecurityConfig` 한 곳에서 관리한다. CLAUDE.md 문구도 고친다.
+  - ⚠️ [개정] **`WebMvcConfig` 클래스와 `@EnableSpringDataWebSupport(pageSerializationMode = VIA_DTO)` 어노테이션은 반드시 유지한다.** 이걸 지우면 페이지 응답 구조(`res.data.data.page.totalPages`)가 바뀌어 프론트 페이지네이션이 전부 깨진다.
+- **쓰지 않는 메서드/필드 제거**: `ProductImageRepository.deleteByProductId`, `ChatMessageRequest.roomId`.
+- **계층 정리**: `AuthController`의 이메일 중복 체크를 `EmailService`로 옮긴다.
+- **채팅 직렬화 통일 + Jackson2 ObjectMapper 빈 제거** [개정 — 순서 중요]:
+  1. 지금 Jackson2 `ObjectMapper` 빈(RedisConfig)은 **`ChatPublisher`와 `ChatSubscriber` 둘 다** 주입받고 있다.
+  2. 먼저 `ChatPublisher`에서 로그용 재직렬화를 제거한다(메시지 본문 전체를 info 로그에 남기는 문제도 해결).
+  3. 다음으로 `ChatSubscriber`를 `chatRedisTemplate` 값 직렬화기로 역직렬화하도록 바꾼다(`new String(bytes)` 플랫폼 인코딩 문제도 해결).
+  4. **두 곳을 모두 전환하고 빈을 쓰는 곳이 없는지 grep으로 확인한 뒤에** 빈을 삭제한다. 순서가 바뀌면 서버가 뜨지 않는다.
+  5. 삭제 전후로 날짜 형식(`"2026-04-29T12:00:00"` 문자열)이 그대로인지 **REST 응답(주문/상품/게시글 등)과 STOMP 채팅 메시지의 `createdAt` 둘 다** 비교한다.
+- **오타/주석 오류**: "12개" 주석, 조회수 키 콜론, "10장" 오타를 고친다. 음수 page는 0으로 보정한다.
+- **이미지 수정 순서**: 새 이미지 업로드에 **성공한 다음** 기존 S3 이미지를 삭제한다.
+- **테스트 정리**: `generatePassword.java`를 삭제한다. 로그인 정지 테스트는 `AuthServiceTest`로 분리한다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 그룹 4. 성능 (N+1 쿼리)
+- `ChatService.getMyRooms`: 방마다 모든 메시지를 불러온다 → 마지막 메시지 1건만 조회한다.
+- `OrderService.getMyOrders/getMySales`: 주문마다 Payment를 조회한다 → `findByOrderIdIn`으로 한 번에 조회한다.
+- `BoardListResponse.commentCount`: 게시글마다 댓글 전체를 로딩한다 → COUNT를 GROUP BY해서 한 번에 조회한다.
+- `Product.images`, `Board.comments`에 `@BatchSize(size = 100)`을 추가한다.
+- `PointService` 출금 목록 → User fetch join.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 테스트 계획
+- 그룹마다 `./gradlew test`를 실행한다. `@SpringBootTest`는 MySQL(3307)과 Redis(6379)가 실행 중이어야 한다.
+- 추가할 단위 테스트(Mockito):
+  - 주문: READY가 아닌 주문 승인 거부 / CONFIRMING 중복 승인 시 `PAYMENT_IN_PROGRESS` / PAID 취소 시 CANCELLING → 토스 cancel(Idempotency-Key) → REFUNDED
+  - [개정3] 취소 요청이 `ALREADY_CANCELED_PAYMENT`로 실패해도 토스 조회가 CANCELED면 **완료 처리**(PAID로 되돌리지 않음)
+  - [개정3] 복구 시 토스 금액과 `totalPrice`가 다르면 처리하지 않음
+  - [개정3] 조건부 UPDATE가 `updatedAt`을 갱신하는지
+  - [개정] 승인 요청이 `ALREADY_PROCESSED_PAYMENT`로 실패해도 토스 조회가 DONE이면 **취소되지 않고 PAID로 처리**됨
+  - [개정] 조회 결과가 ABORTED일 때만 `failPayment()`로 되돌림
+  - 배치: 자동 확정 시 포인트 적립(order_id 기록), 건별 실패 격리, 멈춘 CANCELLING 복구
+  - 웹훅: 토스 재조회 결과 기준으로 처리 / 재조회 실패해도 200
+  - 포인트: 거절 시 REFUND 타입
+  - 상품: SOLD 변경 차단, 진행 중 주문이 있을 때 변경 차단
+  - JWT: refresh 타입 토큰 거부, type이 없는 기존 access 토큰 호환
+  - 이메일: 5회 실패 시 코드 폐기
+  - 댓글 응답 JSON 필드명
+- [개정] 통합 테스트(`@SpringBootTest`, DB 필요):
+  - **만료 배치와 결제 승인이 동시에 실행되면 결제 쪽이 이긴다**(조건부 UPDATE 검증)
+  - `(order_id, type)` 유니크 제약으로 이중 적립이 막힌다
+- 기존 `OrderServiceConcurrencyTest`(100명 동시 구매 → 1명만 성공)가 계속 통과하는지 확인한다.
+- `./gradlew bootJar -x test`(CI 방식)로 빌드를 확인한다.
+- [개정] 토스 테스트 키로 승인 전/실패/중복 승인 시 조회·승인 API의 실제 응답을 확인한다(1-4의 판단 규칙 확정용).
+- [개정4] 토스 문서와 테스트 키로 취소 API의 `Idempotency-Key` 동작(같은 키로 재요청했을 때의 응답)을 확인한다(1-7, 1-17).
+- [개정4] 단위 테스트: `ClientIpResolver`가 `X-Real-IP`를 우선 쓰고 `X-Forwarded-For`는 무시하는지 / 결과 불명 승인이 409 + `PAYMENT_IN_PROGRESS`인지 / 모든 실패 응답에 `code`가 있는지
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 배포 시 주의
+- 새 컬럼: `point_history.order_id`. `ddl-auto: update`로 컬럼은 자동 추가되지만, **유니크 제약은 수동 DDL로 실행**한다(1-18).
+- 새 enum 값: `OrderStatus.CANCELLING`. `orders.status`는 `VARCHAR(20)`이라 문제없다.
+- 토큰 `type` 호환 코드: 배포 후 7일이 지난 다음 배포에서 제거한다(2-1).
+- 보정 SQL: 운영 DB에서 조회 결과를 먼저 확인받은 뒤 실행한다(1-18).
+- [개정4] 클라이언트 IP: 백엔드는 nginx가 덮어쓰는 `X-Real-IP`에 의존한다(1-12). 서버 nginx.conf의 `proxy_set_header X-Real-IP $remote_addr;`를 지우지 않는다. nginx 앞에 CDN이나 로드밸런서를 추가하면 IP 추출 방식을 다시 검토한다. (nginx.conf는 저장소에 없고 서버에만 있다.)
+
+- [개정5] **서버 포트 노출 정리 (코드와 별개, 이번 작업 후 서버에서 진행)**
+  - `X-Real-IP`를 믿을 수 있는 건 **모든 요청이 nginx를 거칠 때뿐**이다.
+  - 그런데 서버 `docker-compose.yml`은 backend `8080`, mysql `3307`, redis `6379`를 모두 `0.0.0.0`으로 열어 둔 상태다(Desktop이 확인한 내용이다. 저장소에 없는 파일이라 Claude Code는 직접 확인하지 못했다).
+  - 지금은 오라클 보안 목록이 80/443만 허용해서 막혀 있을 뿐이다. Docker는 방화벽 규칙을 직접 만들기 때문에 firewalld 설정만으로는 막히지 않을 수 있다.
+  - 보안 목록이 열리면 생기는 일: 백엔드에 직접 붙어 `X-Real-IP`를 조작할 수 있고, 비밀번호 없는 Redis에 있는 토큰과 인증코드가 노출된다.
+  - **조치**:
+    - backend `8080`, redis `6379` 포트 매핑을 제거한다(컨테이너끼리는 `secondhand-net` 내부 네트워크로 통신한다).
+    - MySQL은 필요하면 `"127.0.0.1:3307:3306"`처럼 서버 안에서만 열리게 바꾼다.
+  - ⚠️ **매핑을 지우기 전에 확인할 것**:
+    - nginx의 `proxy_pass`가 컨테이너 이름(예: `http://backend:8080`)을 쓰는지 확인한다. `localhost:8080`이나 서버 IP를 쓰고 있다면 매핑을 지우는 순간 서비스가 끊긴다.
+    - 배포 스크립트나 헬스체크가 `localhost:8080`을 호출하는지도 확인한다.
+
+## 그룹 1 진행 순서 (개정5)
+그룹 1은 항목이 많아서 한 번에 하면 테스트가 실패했을 때 원인을 찾기 어렵다. 아래 단계로 나누고, **단계마다 `./gradlew test` 통과 → CHANGELOG 기록 → 커밋(한글 메시지)** 순서로 진행한다. push는 그룹 1 전체가 끝난 뒤 한 번만 한다(현재 브랜치 `feat/claude-code-work` — main 배포와는 무관).
+
+| 단계 | 항목 | 이유 / 선행 조건 |
+|---|---|---|
+| 1-A | 1-1, 1-13, 1-12(+`ClientIpResolver`), 1-14, 1-15, 1-16 | 서로 독립적이고 빠르다. 무료 구매와 비밀번호 노출부터 막는다. |
+| 1-B | 2-13(`code` 필드) → 1-3, 1-5, 1-6, 1-2, 1-4, 1-17(CONFIRMING 쪽) | 결제 승인 흐름. **시작 전에 토스 테스트 키로 실측** |
+| 1-C | 1-7, 1-17(CANCELLING 쪽) | 환불. **시작 전에 멱등키 문서 확인** |
+| 1-D | 1-9, 1-8, 1-17(자동확정 건별 분리), 1-18 | 포인트. 락이 먼저 있어야 정산 로직을 안전하게 추출할 수 있다. |
+| 1-E | 1-10, 1-11 | 상품 상태. 1-B의 조건부 UPDATE를 재사용한다. |
+
+- 1-18 운영 DB 보정 SQL은 조회 결과를 사용자(와 Desktop)에게 먼저 보여준 뒤에만 실행한다.
+
+## 프론트 후속 작업 (이번 범위 아님, 기록용)
+- 주문 상태 `CANCELLING`("환불 처리 중")을 표시한다.
+- 새 에러코드 메시지(`ORDER_INVALID_STATUS`, `PRODUCT_HAS_ACTIVE_ORDER`, 인증 시도 초과, 재발송 쿨다운, 로그인 잠금)를 처리한다.
+- 2-11을 수정한 뒤 댓글 삭제 버튼 표시가 맞는지 확인한다.
+- [개정3] `PaymentSuccessPage.jsx`의 catch는 지금 어떤 에러든 `/payment/pending`(처리 중)으로 보낸다(36~38번 줄 확인함). 2-13의 `code`/상태코드로 구분해서, 확실한 실패는 실패 페이지로, `PAYMENT_IN_PROGRESS`만 pending 페이지로 보낸다.
+- [개정3] 주문 취소가 CANCELLING을 거치므로, 취소 버튼을 누른 뒤 "환불 처리 중" 안내를 보여주고 버튼을 비활성화한다(`MyOrdersPage.jsx`).
+- `ProductDetailPage.jsx`에 남아 있는 레거시 `createOrder` import와 `api/order.js`의 `createOrder`를 제거한다.
+
+**범례**: 🔴 즉시 수정 필요(돈/보안) · 🟠 장애 가능 · 🟡 정리/개선

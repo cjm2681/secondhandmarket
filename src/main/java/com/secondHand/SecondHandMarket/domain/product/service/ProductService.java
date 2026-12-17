@@ -10,6 +10,7 @@ import com.secondHand.SecondHandMarket.domain.user.Repository.UserRepository;
 import com.secondHand.SecondHandMarket.domain.user.entity.User;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
+import com.secondHand.SecondHandMarket.global.util.ClientIpResolver;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -84,9 +85,7 @@ public class ProductService {
 
     // 판매글 상세 조회 + Redis TTL 기반 조회수 중복 방지
     @Transactional
-    public ProductResponse getDetail( Long productId, HttpServletRequest request) {
-        Product product = productRepository.findByIdWithImages(productId)
-                .orElseThrow(() -> new CustomException(ErrorCode.PRODUCT_NOT_FOUND));
+    public ProductResponse getDetail(Long productId, HttpServletRequest request) {
 
         String viewer = getViewerIdentifier(request);
 
@@ -97,18 +96,34 @@ public class ProductService {
         //   DB 이력 테이블: 매 조회마다 SELECT+INSERT → 100만건 기준 30ms 이상으로 성능 저하 (직접 측정)
         //   Redis: O(1) 조회, TTL 자동 만료 → 10ms 이하 유지, 데이터 누적 없음
         //
-        // 키 구조: "VIEW:PRODUCT:{productId}:{userId or IP}"
+        // 키 구조: "VIEW:PRODUCT:{productId}:{USER:userId 또는 IP:ip}"
+        //   (이전 코드는 "VIEW:PRODUCT" 뒤 콜론이 빠져 있어 주석의 키 구조와 달랐음 → 수정)
         // TTL = 1시간 → 1시간 후 키 자동 만료 → 동일 사용자도 재조회 카운트 가능
-        String key = "VIEW:PRODUCT" + productId + ":" + viewer;
+        String key = "VIEW:PRODUCT:" + productId + ":" + viewer;
 
-        if (!Boolean.TRUE.equals(redisTemplate.hasKey(key))) {
-            product.increaseViewCount();         // Dirty Checking → 트랜잭션 커밋 시 자동 UPDATE
-            redisTemplate.opsForValue().set(key, "1", 1L, TimeUnit.HOURS);
+        // setIfAbsent (Redis SET NX EX): "키가 없을 때만 저장"을 한 번의 원자적 명령으로 처리
+        //   이전 방식(hasKey 확인 → set 저장)은 두 명령 사이에 같은 사용자의 요청이 동시에 들어오면
+        //   둘 다 "키 없음"으로 판단해 조회수가 2 증가할 수 있었음
+        //   true  → 이번이 1시간 내 첫 조회 → 조회수 증가
+        //   false → 이미 조회한 기록 있음 → 증가하지 않음
+        Boolean firstView = redisTemplate.opsForValue()
+                .setIfAbsent(key, "1", 1L, TimeUnit.HOURS);
+
+        if (Boolean.TRUE.equals(firstView)) {
+            // JPQL 벌크 UPDATE로 증가 → @Version이 올라가지 않음
+            // (결제 중인 상품을 누가 조회해도 낙관적 락 충돌이 생기지 않음 — ProductRepository 주석 참고)
+            productRepository.increaseViewCount(productId);
 
             long end = System.currentTimeMillis();
             log.info("[조회수 처리 시간 - Redis방식] 처리시간: {}ms", end - start);
-
         }
+
+        // 상품 조회는 조회수 증가 "이후"에 수행
+        //   벌크 UPDATE는 영속성 컨텍스트(1차 캐시)를 거치지 않으므로,
+        //   먼저 조회해 둔 엔티티가 있으면 증가 전 값이 응답에 담김
+        //   → 증가 후에 조회하면 DB의 최신 조회수가 응답에 반영됨
+        Product product = productRepository.findByIdWithImages(productId)
+                .orElseThrow(() -> new CustomException(ErrorCode.PRODUCT_NOT_FOUND));
 
         return ProductResponse.from(product);
     }
@@ -126,13 +141,9 @@ public class ProductService {
             return "USER:" + userId;
         }
 
-        // X-Forwarded-For: 로드밸런서/프록시 환경에서 실제 클라이언트 IP 추출
-        // 없으면 직접 연결 IP 사용
-        String ip = request.getHeader("X-Forwarded-For");
-        if (ip == null || ip.isBlank()) {
-            ip = request.getRemoteAddr();
-        }
-        return "IP:" + ip;
+        // 비로그인: nginx가 덮어쓰는 X-Real-IP 기준으로 실제 클라이언트 IP 추출
+        //   (X-Forwarded-For는 nginx가 설정하지 않아 조작 가능/전원 동일 IP 문제가 있었음 — ClientIpResolver 주석 참고)
+        return "IP:" + ClientIpResolver.resolve(request);
     }
 
 

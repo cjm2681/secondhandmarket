@@ -91,10 +91,8 @@ public class Product extends BaseEntity {
         this.status = status;
     }
 
-    // Dirty Checking 활용 - 별도 save() 호출 없이 트랜잭션 커밋 시 자동 UPDATE
-    public void increaseViewCount() {
-        this.viewCount++;
-    }
+    // 조회수 증가는 엔티티 메서드가 아니라 ProductRepository.increaseViewCount()(JPQL 벌크 UPDATE)로 처리
+    //   엔티티를 수정하면 @Version이 올라가 결제 중 낙관적 락 충돌을 일으키기 때문 (해당 메서드 주석 참고)
 
     // 소프트 삭제
     public void delete() {

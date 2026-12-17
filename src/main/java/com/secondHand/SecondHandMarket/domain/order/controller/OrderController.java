@@ -8,7 +8,6 @@ import com.secondHand.SecondHandMarket.global.response.ApiResponse;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
-import org.h2.expression.Variable;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -25,14 +24,10 @@ public class OrderController {
 
     private final OrderService orderService;
 
-    // 주문 + 결제 생성
-    @PostMapping
-    public ResponseEntity<ApiResponse<OrderResponse>> create(
-            @AuthenticationPrincipal Long userId,
-            @Valid @RequestBody OrderCreateRequest request) {
-        return ResponseEntity.status(HttpStatus.CREATED)
-                .body(ApiResponse.ok("주문 완료", orderService.create(userId, request)));
-    }
+    // [삭제됨] POST /api/orders — 레거시 Mock 결제 엔드포인트
+    //   결제 없이 즉시 PAID/SOLD 처리되어 "무료 구매 → 구매 확정 → 판매자 포인트 적립 → 출금"이
+    //   가능한 보안 구멍이었음. 프론트에서도 이미 사용하지 않아(주석 처리) 제거.
+    //   주문은 반드시 POST /api/orders/ready → 토스 결제창 → POST /api/orders/confirm 흐름을 거친다.
 
     // 내 구매 내역
     @GetMapping("/my-purchases")
