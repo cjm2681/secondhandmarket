@@ -324,3 +324,141 @@
 - ③ 이중 승인 curl → `ALREADY_PROCESSED_PAYMENT`
 - ④ 이중 취소 curl → `ALREADY_CANCELED_PAYMENT`와 멱등키 동작
 - ⑤ IN_PROGRESS → 10분 뒤 EXPIRED
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## [1-B E2E] 2026-12-18 — 실제 테스트 결제로 확인
+
+**① 정상 결제** (사용자가 로컬 프론트 결제창에서 테스트 결제, 주문 id 70, 1,112원, 결제수단 "간편결제")
+- 서버 로그: `[토스 승인] 응답 200 - status: DONE` → `[결제 완료] orderId: 70`
+- 토스 조회 `GET /v1/payments/orders/ORDER-24093839-1797595585047` → **200, status `DONE`, totalAmount 1112**
+  - **우리 tossOrderId로 조회하면 실제 결제가 정상으로 잡힌다** → "404 = 결제 없음" 규칙의 전제(형식 버그 없음)가 확인됐다.
+- DB 확인(`docker exec mysql`)
+  - orders: `PAID`, updated_at = 승인 시각(조건부 UPDATE가 updatedAt 갱신)
+  - payment: `PAID`, paymentKey 저장됨(24자), paid_at 기록
+  - product: `SOLD`
+
+**③ 이중 승인** (위 결제의 실제 paymentKey/orderId/amount로 confirm을 curl로 한 번 더 호출)
+- → **400 `ALREADY_PROCESSED_PAYMENT`**
+- 문서 내용이 실측으로 확인됐다. 이 응답을 실패로 처리하면 안 되며, 지금 코드는 토스 조회(DONE)로 성공 처리한다(`OrderConfirmPaymentTest`로 검증).
+
+**남은 E2E**: ② 실패 카드, ④ 이중 취소·멱등키(1-C 구현 후), ⑤ IN_PROGRESS → EXPIRED
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+# [그룹 1-C] 2026-12-18 — 결제 취소 = 실제 환불 (1-7, 1-17 CANCELLING 쪽, 구매 확정 조건부 UPDATE)
+
+설계 근거: BEFORE_CHANGE.md "[개정7] 1-C 확정 설계" (Desktop 크로스체크 반영)
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-7. 주문 취소 — PAID는 토스 결제취소 API로 실제 환불
+
+**수정한 부분**
+- `OrderStatus.CANCELLING`(환불 진행 중)을 추가했다. `orders.status`는 `VARCHAR(20)`이라 DB 변경이 필요 없다.
+- `Orders.cancelIdempotencyKey` 컬럼을 추가했다(`cancel_idempotency_key`, VARCHAR(64), nullable — `ddl-auto: update`로 자동 추가되는 것을 로컬에서 확인).
+- `Orders.cancel()` / `confirm()` 엔티티 메서드를 제거했다. 주문 상태 전이는 모두 조건부 UPDATE로만 한다.
+- `OrderRepository.startCancelling(id, key, now)`: `PAID → CANCELLING`과 멱등키 저장을 한 문장으로 처리하는 조건부 UPDATE
+- `OrderStatusUpdater`
+  - `startCancelling(orderId, userId)`: 본인 확인 후 상태별로 처리한다.
+    - READY → 조건부 `READY → CANCELLED`, 결제 **CANCELLED**, 상품 SALE (토스 호출 없음)
+    - PAID → 새 UUID 멱등키로 `CANCELLING`
+    - CONFIRMING → 409 `PAYMENT_IN_PROGRESS`
+    - CANCELLING → 409 `REFUND_IN_PROGRESS`
+    - CONFIRMED → 400 `ORDER_ALREADY_CONFIRMED`
+    - CANCELLED → 400 `ORDER_INVALID_STATUS`
+  - `completeCancel`: `CANCELLING → CANCELLED`, 결제 REFUNDED, 상품 SALE
+  - `revertCancel`: `CANCELLING → PAID`
+  - `findConfirmingBefore`를 `findStatusBefore(status, time)`로 일반화했다.
+- `TossPaymentService.cancel(paymentKey, reason, idempotencyKey)`
+  - 전액 취소, `Idempotency-Key` 헤더 포함
+  - 결과는 `TossCancelResult`로 나눈다: APPROVED(200) / REJECTED(확실한 4xx) / UNCERTAIN(무응답·5xx·`409 IDEMPOTENT_REQUEST_PROCESSING`)
+  - 분류 로직은 `classifyCancelError`로 분리해 단위 테스트한다.
+  - 로그에는 결제키 앞 10자만 남긴다.
+- `PaymentResultHandler.applyCancelResult` / `resolveCancelByLookup`: 취소 판단 규칙 표를 구현했다.
+  - **응답을 못 받았을 때(UNCERTAIN)는 조회가 DONE이어도 PAID로 되돌리지 않고 보류한다.**
+  - PAID 복구는 확실한 4xx이거나 배치(10분 경과)일 때만 한다.
+  - 표에 없는 상태는 보류하고 `log.error`를 남긴다.
+- `OrderService.cancel()`: `NOT_SUPPORTED`로 바꿨다. 흐름은 startCancelling → (READY면 종료) → 토스 취소 → 판단이다.
+  - 응답: 200 / 400 `PAYMENT_CANCEL_FAILED` / 409 `REFUND_IN_PROGRESS`
+- `ErrorCode`: `REFUND_IN_PROGRESS`(409), `PAYMENT_CANCEL_FAILED`(400)를 추가하고, 쓰이지 않게 된 `ORDER_CANNOT_CANCEL`을 제거했다.
+
+**이유**
+- PAID 취소가 DB만 REFUNDED로 바꾸고 **토스에는 요청을 보내지 않아 실제 환불이 되지 않았다**.
+- 결제 전(READY) 취소도 결제를 "REFUNDED(환불)"로 기록했다.
+- 멱등키를 주문마다 고정하면, 첫 취소 실패 후 다시 취소해도 15일 동안 첫 실패 응답만 돌아와 환불할 수 없게 된다(Desktop 개정6). 그래서 시도마다 새로 만든다.
+- 토스 응답을 못 받았을 때 조회가 DONE이라고 바로 되돌리면, 토스가 아직 처리 중이었을 경우 "환불됐는데 PAID"가 되고 구매 확정 시 포인트까지 적립된다(Desktop 개정7).
+
+**결과**
+- PAID 주문을 취소하면 실제로 환불된다. 결과가 불명확하면 CANCELLING으로 남고 배치가 확정한다.
+- 멈춘 CANCELLING 상태는 아래 배치가 복구한다.
+- **알려진 제한(정책)**: 구매자는 구매 확정 전까지 일방적으로 취소(환불)할 수 있다. 실서비스라면 배송 시작 후 제한이나 판매자 동의가 필요하다.
+- 프론트 영향: 취소 응답으로 409 `REFUND_IN_PROGRESS`가 새로 올 수 있다. "환불 처리 중" 안내와 주문 상태 `CANCELLING` 표시는 프론트 후속 작업이다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-17 (CANCELLING 쪽). 멈춘 환불 복구 배치
+
+**수정한 부분**
+- `PaymentSyncScheduler.syncCancellingOrders()`(5분마다, `@Transactional` 없음, 건별 처리)
+  - 대상: CANCELLING이 된 지 **10분이 지난** 주문
+  - 토스 조회 결과: CANCELED → 완료 / DONE·404 → PAID 복구 + `log.error`(관리자 확인) / 그 외 → 유지
+- 재시도(같은 멱등키로 다시 취소 요청)는 하지 않는다. 사용자가 다시 누르면 새 키로 새로 시도한다.
+
+**이유**
+- CANCELLING도 CONFIRMING처럼 중간에 멈출 수 있다(응답을 못 받음, 환불 후 DB 반영 실패).
+- 10분으로 잡은 이유: 토스 취소는 만료 시간이 없고, 응답을 못 받은 경우 토스 처리가 끝날 때까지 넉넉히 기다려야 안전하다.
+
+**결과**
+- 응답을 못 받은 환불도 10~15분 안에 확정된다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 구매 확정과 환불의 경쟁 방지 (1-D에서 당겨옴)
+
+**수정한 부분**
+- `OrderService.confirmOrder()`: 엔티티 `order.confirm()` 대신 조건부 UPDATE `PAID → CONFIRMED`로 바꿨다.
+  - **1건이 바뀌었을 때만** 같은 트랜잭션에서 포인트를 적립한다.
+  - 0건이면 400 `ORDER_CANNOT_CONFIRM`을 반환하고 적립하지 않는다.
+  - UPDATE가 1차 캐시를 비우므로 주문을 다시 조회한 뒤 적립한다.
+- `PaymentSyncScheduler.autoConfirmOrders()`: 같은 조건부 UPDATE로 바꿨다. 상태가 바뀐 건은 건너뛴다.
+  - 포인트 적립(1-8)과 건별 트랜잭션(1-17)은 1-D에서 한다(코드에 `TODO(1-D)` 표시).
+
+**이유**
+- 1-C에서 CANCELLING이 생기면서 경쟁 상황이 실제로 생긴다: 확정 요청이 PAID를 읽음 → 그 사이 취소가 CANCELLING으로 바꾸고 환불 → 확정 요청이 오래된 PAID를 보고 CONFIRMED를 덮어쓰고 포인트 적립 → **환불도 되고 판매자 포인트도 적립**
+- 자동 확정 배치에도 같은 위험이 있다.
+
+**결과**
+- 확정과 환불 중 한쪽만 성공한다(실제 MySQL 통합 테스트로 확인). 환불이 이기면 포인트는 적립되지 않는다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-C 테스트 결과
+
+**추가한 테스트**
+- `OrderCancelTest` (13개): 취소 판단 규칙 표의 각 행
+  - READY는 토스를 호출하지 않음 / 200 CANCELED(멱등키 전달) / `ALREADY_CANCELED` 4xx + 조회 CANCELED → 완료
+  - 확실한 거절 + DONE → PAID 복구·400
+  - **무응답 + DONE → 되돌리지 않고 409** / 5xx + DONE → 되돌리지 않음
+  - 409 처리 중 + CANCELED → 완료 / 200 PARTIAL_CANCELED → 보류 / 거절 + 404 → 복구 / 무응답 + 조회 실패 → 보류
+  - 배치: DONE → 복구, CANCELED → 완료 / 전이에서 졌을 때 현재 상태 기준 결과
+- `OrderStatusUpdaterTest` (+9개): 상태별 취소 허용 범위 6종
+  - READY 취소 시 결제 CANCELLED·상품 SALE
+  - **PAID 취소는 시도마다 다른 멱등키**
+  - 확정에 진 취소는 거부
+  - 웹훅 조회가 CANCELLING을 무시함
+- `TossCancelClassificationTest` (5개): 400 ALREADY_CANCELED·일반 4xx·다른 409 → REJECTED / 409 IDEMPOTENT_REQUEST_PROCESSING·5xx → UNCERTAIN
+- `OrderStatusTransitionIntegrationTest` (+3개, **실제 MySQL**)
+  - **구매 확정과 환불 시작이 동시에 와도 한쪽만 이기고, 환불이 이기면 포인트 적립 0건**(확정이 이기면 48,500원 1건)
+  - CANCELLING 주문은 확정되지 않고 포인트도 적립되지 않음
+  - 환불 완료와 PAID 복구가 동시에 와도 한쪽만 이김
+
+**실행 결과**
+- `./gradlew test`: **81개 전부 통과**(실제 MySQL·Redis).
+- 동시성 통합 테스트를 `--rerun-tasks`로 3번 더 반복: 모두 통과.
+
+**남은 E2E (백엔드 재시작 후)**
+- 주문 70을 화면에서 취소 → 토스 조회 CANCELED, DB CANCELLED/REFUNDED/SALE
+- 같은 paymentKey로 curl 이중 취소 → `ALREADY_CANCELED_PAYMENT`
+- 결제창 취소 → 결제 CANCELLED(REFUNDED 아님)
+- 실패 카드 / IN_PROGRESS → EXPIRED

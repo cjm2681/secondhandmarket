@@ -20,6 +20,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 
 // 결제 승인 흐름의 "짧은 DB 트랜잭션"들을 모아둔 컴포넌트
 //
@@ -173,16 +174,152 @@ public class OrderStatusUpdater {
         return true;
     }
 
+    // ───────────────────────── [1-C] 취소 / 환불 ─────────────────────────
+
+    // startCancelling 결과
+    //   READY_CANCELLED: 결제 전 주문 → 토스 호출 없이 바로 취소 완료됨
+    //   REFUND_STARTED : PAID 주문 → CANCELLING으로 커밋됨 → 호출하는 쪽이 토스 취소 API를 불러야 함
+    public enum CancelKind { READY_CANCELLED, REFUND_STARTED }
+
+    public record CancelStart(
+            CancelKind kind,
+            PaymentTarget target,
+            String paymentKey,       // REFUND_STARTED일 때만: 토스 취소 API 경로에 쓰는 결제 키
+            String idempotencyKey    // REFUND_STARTED일 때만: 이번 취소 시도의 멱등키
+    ) {
+    }
+
+    // [트랜잭션 1] 주문 취소 시작
+    //
+    // 상태별 처리 (docs/BEFORE_CHANGE.md "[개정7] 1-C 확정 설계")
+    //   READY      → 조건부 READY → CANCELLED, 결제 CANCELLED, 상품 SALE (결제 전이라 토스 호출 없음)
+    //   PAID       → 조건부 PAID → CANCELLING + 새 멱등키 저장 (환불은 트랜잭션 밖에서 토스 호출)
+    //   CONFIRMING → 409 PAYMENT_IN_PROGRESS (결제 승인 진행 중)
+    //   CANCELLING → 409 REFUND_IN_PROGRESS  (이미 환불 진행 중 — 더블클릭)
+    //   CONFIRMED  → 400 ORDER_ALREADY_CONFIRMED
+    //   CANCELLED  → 400 ORDER_INVALID_STATUS
+    //
+    // 이전 코드의 문제
+    //   - PAID 취소가 DB만 REFUNDED로 바꾸고 토스에는 아무 요청도 안 보냄 → 실제 환불이 안 됐음
+    //   - 결제 전(READY) 취소도 결제를 REFUNDED(환불)로 기록
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public CancelStart startCancelling(Long orderId, Long userId) {
+        Orders order = findOrder(orderId);
+
+        // 본인 주문인지 확인
+        if (!order.getBuyer().getId().equals(userId)) {
+            throw new CustomException(ErrorCode.ORDER_FORBIDDEN);
+        }
+
+        PaymentTarget target = PaymentTarget.of(order);
+        OrderStatus status = order.getStatus();
+
+        if (status == OrderStatus.READY) {
+            if (cancelReady(orderId)) {
+                return new CancelStart(CancelKind.READY_CANCELLED, target, null, null);
+            }
+            // 확인 직후 다른 경로가 상태를 바꿈 (예: 그 사이 결제 승인 시작) → 바뀐 상태로 다시 판단
+            status = currentStatus(orderId);
+        }
+
+        if (status == OrderStatus.PAID) {
+            // 조건부 UPDATE가 1차 캐시를 비우기 전에 결제 키를 먼저 읽어 둠
+            String paymentKey = paymentRepository.findByOrderId(orderId)
+                    .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND))
+                    .getPaymentKey();
+
+            // 취소 시도마다 새 멱등키 (주문마다 고정하면 첫 실패 응답이 15일간 반복됨 — Orders 주석 참고)
+            String idempotencyKey = UUID.randomUUID().toString();
+
+            if (orderRepository.startCancelling(orderId, idempotencyKey, LocalDateTime.now()) == 1) {
+                return new CancelStart(CancelKind.REFUND_STARTED, target, paymentKey, idempotencyKey);
+            }
+            // 확인 직후 다른 경로가 먼저 바꿈 (예: 동시에 구매 확정 → CONFIRMED)
+            status = currentStatus(orderId);
+        }
+
+        throw new CustomException(cancelRejection(status));
+    }
+
+    // 취소할 수 없는 상태 → 에러 코드
+    private ErrorCode cancelRejection(OrderStatus status) {
+        return switch (status) {
+            case CONFIRMING -> ErrorCode.PAYMENT_IN_PROGRESS;
+            case CANCELLING -> ErrorCode.REFUND_IN_PROGRESS;
+            case CONFIRMED -> ErrorCode.ORDER_ALREADY_CONFIRMED;
+            default -> ErrorCode.ORDER_INVALID_STATUS;
+        };
+    }
+
+    // 결제 전(READY) 주문 취소 — startCancelling과 같은 트랜잭션 안에서 실행
+    //   결제 CANCELLED: 돈이 빠지지 않았으므로 REFUNDED(환불)가 아님
+    //   상품: 이 주문이 RESERVED로 잡아둔 상품을 다시 판매중으로
+    private boolean cancelReady(Long orderId) {
+        int updated = orderRepository.updateStatusIf(
+                orderId, OrderStatus.READY, OrderStatus.CANCELLED, LocalDateTime.now());
+        if (updated == 0) {
+            return false;
+        }
+        paymentRepository.findByOrderId(orderId)
+                .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND))
+                .fail();
+        Product product = findOrder(orderId).getProduct();
+        if (product.getStatus() == ProductStatus.RESERVED) {
+            product.updateStatus(ProductStatus.SALE);
+        }
+        log.info("[주문 취소] 결제 전 주문 취소 - orderId: {}", orderId);
+        return true;
+    }
+
+    // [트랜잭션 2-a] 환불 완료: CANCELLING → CANCELLED, 결제 REFUNDED, 상품 SALE
+    // 토스가 CANCELED를 확인해 준 경우에만 호출 (취소 응답 200 또는 조회 결과)
+    // 반환: true = 이번 호출이 완료 처리함 / false = 다른 경로가 이미 처리함(아무것도 바꾸지 않음)
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean completeCancel(Long orderId) {
+        int updated = orderRepository.updateStatusIf(
+                orderId, OrderStatus.CANCELLING, OrderStatus.CANCELLED, LocalDateTime.now());
+        if (updated == 0) {
+            return false;
+        }
+
+        paymentRepository.findByOrderId(orderId)
+                .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND))
+                .refund();   // 실제로 돈이 나갔다가 돌아갔으므로 REFUNDED
+
+        // 결제 완료로 SOLD가 됐던 상품을 다시 판매중으로
+        Product product = findOrder(orderId).getProduct();
+        if (product.getStatus() == ProductStatus.SOLD || product.getStatus() == ProductStatus.RESERVED) {
+            product.updateStatus(ProductStatus.SALE);
+        }
+
+        log.info("[환불 완료] orderId: {}", orderId);
+        return true;
+    }
+
+    // [트랜잭션 2-b] 환불 실패 → 결제 완료 상태로 복구: CANCELLING → PAID
+    // 토스가 취소를 확실히 거절했고 조회해도 결제가 그대로(DONE)인 경우, 또는 배치가 10분 뒤 DONE을 확인한 경우
+    // 결제(PAID)·상품(SOLD)은 CANCELLING 단계에서 바꾸지 않았으므로 주문 상태만 되돌리면 됨
+    // 반환: true = 이번 호출이 복구함 / false = 다른 경로가 이미 처리함
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean revertCancel(Long orderId) {
+        int updated = orderRepository.updateStatusIf(
+                orderId, OrderStatus.CANCELLING, OrderStatus.PAID, LocalDateTime.now());
+        if (updated == 1) {
+            log.warn("[환불 실패] 주문을 PAID로 복구 - orderId: {}", orderId);
+        }
+        return updated == 1;
+    }
+
     // 현재 주문 상태 조회 (전이에 실패했을 때 "다른 경로가 무엇으로 바꿨는지" 확인용)
     @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true)
     public OrderStatus currentStatus(Long orderId) {
         return findOrder(orderId).getStatus();
     }
 
-    // CONFIRMING이 된 지 일정 시간이 지난 주문 목록 (복구 배치용)
+    // 특정 상태(CONFIRMING / CANCELLING)가 된 지 일정 시간이 지난 주문 목록 (복구 배치용)
     @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true)
-    public List<PaymentTarget> findConfirmingBefore(LocalDateTime time) {
-        return orderRepository.findByStatusAndUpdatedAtBefore(OrderStatus.CONFIRMING, time)
+    public List<PaymentTarget> findStatusBefore(OrderStatus status, LocalDateTime time) {
+        return orderRepository.findByStatusAndUpdatedAtBefore(status, time)
                 .stream()
                 .map(PaymentTarget::of)
                 .toList();

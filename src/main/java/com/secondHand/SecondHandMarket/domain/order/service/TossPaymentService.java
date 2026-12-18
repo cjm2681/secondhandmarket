@@ -1,5 +1,6 @@
 package com.secondHand.SecondHandMarket.domain.order.service;
 
+import com.secondHand.SecondHandMarket.domain.order.dto.TossCancelResult;
 import com.secondHand.SecondHandMarket.domain.order.dto.TossConfirmResult;
 import com.secondHand.SecondHandMarket.domain.order.dto.TossLookupResult;
 import com.secondHand.SecondHandMarket.domain.order.dto.TossPaymentInfo;
@@ -112,6 +113,74 @@ public class TossPaymentService {
             log.error("[토스 승인] 응답 수신 실패 - orderId: {}, error: {}", orderId, e.toString());
             return TossConfirmResult.noResponse();
         }
+    }
+
+    // 토스 결제 전액 취소 (POST /v1/payments/{paymentKey}/cancel) — PAID 주문 환불
+    //
+    // idempotencyKey: Idempotency-Key 헤더 값 (주문의 cancelIdempotencyKey — 취소 시도마다 새로 생성)
+    //   같은 키로 다시 요청하면 토스는 실제로 다시 취소하지 않고 첫 응답을 돌려줌 → 이중 취소 방지
+    //   첫 요청이 아직 처리 중이면 409 IDEMPOTENT_REQUEST_PROCESSING
+    //
+    // 반환: APPROVED(200) / REJECTED(확실한 4xx) / UNCERTAIN(무응답·5xx·409 처리 중)
+    //   판단(완료/복구/보류)은 PaymentResultHandler가 토스 조회까지 보고 결정
+    public TossCancelResult cancel(String paymentKey, String cancelReason, String idempotencyKey) {
+        String requestBody = jsonMapper.createObjectNode()
+                .put("cancelReason", cancelReason)   // cancelAmount 생략 = 전액 취소
+                .toString();
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(TOSS_API_BASE_URL + "/"
+                        + URLEncoder.encode(paymentKey, StandardCharsets.UTF_8) + "/cancel"))
+                .timeout(REQUEST_TIMEOUT)
+                .header("Authorization", authorizationHeader)
+                .header("Content-Type", "application/json")
+                .header("Idempotency-Key", idempotencyKey)
+                .POST(HttpRequest.BodyPublishers.ofString(requestBody))
+                .build();
+
+        try {
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            JsonNode body = jsonMapper.readTree(response.body());
+            int http = response.statusCode();
+
+            if (http == 200) {
+                TossPaymentInfo payment = TossPaymentInfo.from(body);
+                log.info("[토스 취소] 응답 200 - orderId: {}, status: {}", payment.orderId(), payment.status());
+                return TossCancelResult.approved(payment);
+            }
+
+            String code = body.path("code").asString(null);
+            log.warn("[토스 취소] 오류 응답 - http: {}, code: {}, message: {}",
+                    http, code, body.path("message").asString(null));
+
+            return classifyCancelError(http, code);
+
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            log.error("[토스 취소] 요청 중단 - paymentKey 앞 10자: {}", abbreviate(paymentKey));
+            return TossCancelResult.uncertain(0, null);
+        } catch (Exception e) {
+            // 타임아웃/네트워크 오류 → 토스가 취소를 처리했는지 알 수 없음
+            log.error("[토스 취소] 응답 수신 실패 - paymentKey 앞 10자: {}, error: {}", abbreviate(paymentKey), e.toString());
+            return TossCancelResult.uncertain(0, null);
+        }
+    }
+
+    // 취소 API 오류 응답 분류 (단위 테스트를 위해 static으로 분리)
+    //   5xx                                → UNCERTAIN: 토스 내부 오류, 취소가 됐는지 알 수 없음
+    //   409 IDEMPOTENT_REQUEST_PROCESSING  → UNCERTAIN: 같은 멱등키의 첫 요청이 아직 처리 중
+    //   그 외 4xx                           → REJECTED : 토스가 확실히 거절
+    //                                        (400 ALREADY_CANCELED_PAYMENT 포함 — 조회로 최종 확인하면 CANCELED)
+    static TossCancelResult classifyCancelError(int http, String code) {
+        if (http >= 500 || (http == 409 && "IDEMPOTENT_REQUEST_PROCESSING".equals(code))) {
+            return TossCancelResult.uncertain(http, code);
+        }
+        return TossCancelResult.rejected(http, code);
+    }
+
+    // 로그에 결제키 전체를 남기지 않기 위한 축약
+    private static String abbreviate(String value) {
+        return value == null ? null : value.substring(0, Math.min(10, value.length()));
     }
 
     // 토스 결제 조회 (GET /v1/payments/orders/{orderId})

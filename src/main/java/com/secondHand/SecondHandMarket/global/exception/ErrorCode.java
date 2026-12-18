@@ -82,7 +82,6 @@ public enum ErrorCode {
     //   클라이언트가 amount 조작 시 서버에서 DB 저장값과 비교 후 이 에러 반환
     ORDER_NOT_FOUND(HttpStatus.NOT_FOUND, "존재하지 않는 주문입니다"),
     ORDER_FORBIDDEN(HttpStatus.FORBIDDEN, "주문 조회 권한이 없습니다"),
-    ORDER_CANNOT_CANCEL(HttpStatus.BAD_REQUEST, "결제 완료된 주문만 취소할 수 있습니다"),
     PRODUCT_ALREADY_SOLD(HttpStatus.BAD_REQUEST, "이미 판매된 상품입니다"),
     CANNOT_BUY_OWN_PRODUCT(HttpStatus.BAD_REQUEST, "본인 상품은 구매할 수 없습니다"),
     ALREADY_PURCHASED(HttpStatus.BAD_REQUEST, "이미 구매한 상품이거나 취소한 상품입니다"),
@@ -99,6 +98,14 @@ public enum ErrorCode {
     //   409를 쓰는 이유: 2xx(예: 202)면 axios가 성공으로 처리해 프론트가 "결제 완료"를 띄움
     //   409면 기존 프론트의 catch → /payment/pending(처리 중) 화면으로 이동해 안전함
     PAYMENT_IN_PROGRESS(HttpStatus.CONFLICT, "결제를 처리하고 있습니다. 잠시 후 주문 내역에서 확인해주세요"),
+
+    // [1-C] 환불(결제 취소) 관련
+    // REFUND_IN_PROGRESS: 환불 결과를 아직 확정할 수 없음 (CANCELLING 유지 → 배치가 확정)
+    //   - 이미 환불 진행 중인 주문에 취소를 또 누른 경우(더블클릭)
+    //   - 토스 취소 API 응답을 못 받았거나(타임아웃/5xx), 토스가 아직 처리 중인 경우
+    REFUND_IN_PROGRESS(HttpStatus.CONFLICT, "환불을 처리하고 있습니다. 잠시 후 주문 내역에서 확인해주세요"),
+    // PAYMENT_CANCEL_FAILED: 토스가 취소를 확실히 거절했고, 조회해도 결제가 그대로(DONE) → 주문은 PAID로 복구
+    PAYMENT_CANCEL_FAILED(HttpStatus.BAD_REQUEST, "결제 취소에 실패했습니다. 잠시 후 다시 시도해주세요"),
 
     // 구매 확정 불가 메세지
     ORDER_CANNOT_CONFIRM(HttpStatus.BAD_REQUEST, "결제 완료 상태에서만 구매 확정이 가능합니다"),

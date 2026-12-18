@@ -48,11 +48,11 @@ Windows에서는 `gradlew.bat`을 쓰거나 Git Bash에서 `./gradlew`를 사용
 STOMP 엔드포인트 `/ws-chat`(SockJS). 클라이언트는 `/pub/chat/{roomId}`로 전송하고 `/sub/chat/{roomId}`를 구독한다. `StompAuthInterceptor`가 STOMP `CONNECT` 시점에 JWT를 검증한다(HTTP `/ws-chat/**`는 permitAll). 흐름: `ChatController` → `ChatService` 저장 → `ChatPublisher`가 Redis `chat:{roomId}`에 발행 → `ChatSubscriber`(`chat:*` 구독) → `SimpMessagingTemplate`으로 `/sub/chat/{roomId}`에 브로드캐스트. 이 구조로 여러 서버 인스턴스 간 채팅이 공유된다.
 
 ### 주문 & 결제 (토스)
-주문 상태 `READY → CONFIRMING → PAID → CONFIRMED`(또는 `CANCELLED`), 상품 상태 `SALE → RESERVED → SOLD`.
+주문 상태 `READY → CONFIRMING → PAID → CONFIRMED`(또는 `CANCELLED`, 환불 중 `CANCELLING`), 상품 상태 `SALE → RESERVED → SOLD`.
 1. `OrderService.createReady` — 생성한 `tossOrderId`로 READY 주문/결제를 만들고, 가격을 스냅샷하며, 상품을 `RESERVED`로 바꾼다. `Product`에 `@Version`이 있어 동시 예약 시 `PRODUCT_CONFLICT`로 실패한다(`OrderServiceConcurrencyTest` 참고). 같은 구매자/상품의 기존 READY 주문은 먼저 삭제된다.
 2. `OrderService.confirmPayment` — 트랜잭션 없이(`NOT_SUPPORTED`) 실행되며 DB 트랜잭션과 토스 호출을 겹치지 않는다. ① `OrderStatusUpdater.startConfirming`(REQUIRES_NEW)이 본인·금액(DB `totalPrice`)·상태를 검증하고 조건부 UPDATE로 READY→CONFIRMING 커밋 ② `TossPaymentService.confirm`(DB 금액 전송) ③ `PaymentResultHandler`가 판단: 승인 200이어도 `status==DONE`+금액 일치일 때만 성공, 오류/무응답이면 토스 조회 결과로 판단(4xx `ALREADY_PROCESSED_PAYMENT`도 조회가 DONE이면 성공) ④ `completePayment`/`failPayment`(조건부 UPDATE). 응답: 성공 200, 실패 확정 400 `PAYMENT_CONFIRM_FAILED`, 판단 보류 409 `PAYMENT_IN_PROGRESS`(CONFIRMING 유지). 판단 규칙 표는 `docs/BEFORE_CHANGE.md` 1-4 "[실측 2026-12-18]".
 3. 정합성 복구: 주문 상태 전이는 모두 `OrderRepository.updateStatusIf`(조건부 UPDATE + `updatedAt = :now`)로만 한다 — 사용자 요청·웹훅·배치가 동시에 처리해도 한쪽만 이긴다. `WebhookController`(`/api/webhook`, permitAll)는 payload의 status를 믿지 않고 토스 조회로 재확인하며 항상 200을 반환한다. `PaymentSyncScheduler.syncConfirmingOrders`는 5분마다 CONFIRMING이 된 지 2분 지난 주문을 건별 트랜잭션으로 토스 조회해 확정한다(토스 404 "결제 없음"을 실패로 보는 것은 배치에서만).
-4. 취소/실패 시 상품은 `SALE`로 복구된다.
+4. 취소(`OrderService.cancel`, `NOT_SUPPORTED`): READY는 토스 호출 없이 CANCELLED(결제 CANCELLED). PAID는 조건부 `PAID → CANCELLING`(+ 시도마다 새 `cancelIdempotencyKey`) → 토스 취소 API(`Idempotency-Key`) → 판단: 200 CANCELED면 완료(CANCELLED/REFUNDED/SALE), 확실한 4xx면 조회해서 DONE이면 PAID 복구, 무응답/5xx/409 처리 중이면 DONE이어도 CANCELLING 유지(409 `REFUND_IN_PROGRESS`). `syncCancellingOrders` 배치가 10분 지난 CANCELLING을 토스 조회로 확정. 구매 확정(`confirmOrder`, 자동 확정 배치)도 조건부 `PAID → CONFIRMED`라 환불과 동시에 와도 한쪽만 이긴다. 취소/실패 시 상품은 `SALE`로 복구된다.
 5. `confirmOrder`(구매 확정) → CONFIRMED로 바꾸고 판매자에게 수수료 3%를 뺀 포인트를 적립하며 `PointHistory`를 기록한다. `PaymentSyncScheduler.autoConfirmOrders`는 7일 지난 PAID 주문을 매일 03:00에 자동 확정한다.
 6. `PointService`: 출금 신청 시 포인트를 차감하고, 관리자가 승인/거절한다(거절 시 포인트 환원). 모든 변동은 `PointHistory`에 기록된다(차감은 음수).
 

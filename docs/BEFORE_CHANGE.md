@@ -1,6 +1,6 @@
 # 수정 예정 사항 (BEFORE_CHANGE)
 
-> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 6회 반영)
+> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 7회 반영)
 > 범위: 백엔드 전체 (프론트엔드는 이후 별도 진행 — 맨 아래 "프론트 후속 작업" 참고)
 > 진행 방식: 그룹 1 → 2 → 3 → 4 순서로 수정하고, 그룹마다 테스트를 실행한 뒤 결과를 보고한다.
 > 결정 사항: PAID 주문 취소 시 **토스 결제취소 API를 호출해 실제로 환불**한다.
@@ -145,7 +145,7 @@
 - **문제**: `Orders.cancel()`은 PAID/READY만 허용하는데, 웹훅과 배치는 **CONFIRMING** 주문에 `cancel()`을 호출한다.
 - **시나리오**: 토스 결과가 ABORTED/EXPIRED → `ORDER_CANNOT_CANCEL` 예외 → 웹훅은 500(토스 계속 재전송), 배치는 매번 실패 → 주문과 상품이 잠긴 채 남는다.
 - **수정**:
-  - `Orders.failPayment()`(CONFIRMING → CANCELLED)를 추가하고, 1-4·웹훅·배치가 모두 이 메서드만 쓴다(공통 원칙 4).
+  - [개정7 — 구현에 맞게 수정] 결제 실패 처리는 엔티티 메서드가 아니라 **`OrderStatusUpdater.failPayment()`**(조건부 UPDATE `CONFIRMING → CANCELLED`) 하나로 모았다. 1-4·웹훅·배치가 모두 이 메서드만 쓴다(공통 원칙 4). 조건부 UPDATE는 엔티티 메서드로 구현할 수 없기 때문이다.
   - 결제 상태는 `REFUNDED` 대신 `CANCELLED`로 둔다(그동안 쓰이지 않던 enum 값을 사용).
 
 ### 1-6. 배치 복구 시 paymentKey가 빈 문자열로 저장됨 🟠
@@ -173,6 +173,43 @@
        - 판단 불가(조회 실패 등) → CANCELLING 유지 후 1-17 배치에 맡기고, 사용자에게는 "환불 처리 중"으로 응답
 - READY 취소(결제 전)는 토스를 호출할 필요가 없다. 주문·결제를 CANCELLED, 상품을 SALE로 바꾼다(조건부 UPDATE).
 - `OrderStatus`에 `CANCELLING`이 추가된다. `orders.status`는 `VARCHAR(20)`으로 명시되어 있어 DB 변경은 필요 없다.
+
+#### [개정7] 1-C 확정 설계 (Desktop 검토 반영)
+
+**상태별 취소 허용 범위**
+- READY: 토스 호출 없이 조건부 `READY → CANCELLED`, 결제 CANCELLED(REFUNDED 아님), 상품 SALE
+- PAID: 아래 환불 흐름
+- CONFIRMING: 409 `PAYMENT_IN_PROGRESS`
+- CANCELLING: 409 `REFUND_IN_PROGRESS`(새 코드 — 더블클릭은 "처리 중"이라는 의미)
+- CONFIRMED: 400 `ORDER_ALREADY_CONFIRMED`(기존 코드)
+- CANCELLED: 400 `ORDER_INVALID_STATUS`
+
+**PAID 환불 흐름**
+1. [짧은 트랜잭션] 본인 확인 후 조건부 `PAID → CANCELLING` + 새 UUID를 `cancel_idempotency_key`에 저장
+2. [트랜잭션 없음] 토스 취소 API 호출(전액, `Idempotency-Key` 헤더)
+3. 결과 판단(아래 표)
+
+**취소 판단 규칙**
+
+| 취소 API 결과 | 조회 `CANCELED` | 조회 `DONE` | 조회 404 | 조회 실패 / 표에 없는 상태 |
+|---|---|---|---|---|
+| 200 + 응답 status `CANCELED` | (조회 없이) **완료** | — | — | — |
+| **확실한 4xx** (`409 IDEMPOTENT_REQUEST_PROCESSING` 제외) | 완료 (`ALREADY_CANCELED_PAYMENT` 등) | **PAID 복구** + 400 `PAYMENT_CANCEL_FAILED` | PAID 복구 + `log.error` (토스에 결제 없음 = 데이터 이상) | CANCELLING 유지 + 409 `REFUND_IN_PROGRESS` (표에 없는 상태는 `log.error`) |
+| **무응답 / 5xx / 409 처리 중** | 완료 | **CANCELLING 유지 + 409** — 토스가 아직 취소를 처리하는 중일 수 있음. 바로 PAID로 되돌리면 잠시 뒤 환불이 끝나 "환불됐는데 PAID" → 구매 확정 시 포인트까지 적립되는 문제 | CANCELLING 유지 + `log.error` | CANCELLING 유지 + 409 |
+| **배치** (CANCELLING이 된 지 10분 경과, 조회만) | 완료 | PAID 복구 + `log.error` (10분이면 토스 처리가 끝났다고 봄) | PAID 복구 + `log.error` | 유지 (표에 없는 상태는 `log.error`) |
+
+- 완료 = 조건부 `CANCELLING → CANCELLED`, 결제 REFUNDED, 상품 SALE
+- 재시도는 없다. 사용자가 다시 취소하면 새 멱등키로 새로 시도한다.
+- 웹훅은 CONFIRMING만 처리하고 CANCELLING은 무시한다(배치 담당). 테스트로 확인한다.
+
+**구매 확정과 환불의 경쟁 방지 (1-D에서 당겨옴)**
+- 위험: 확정 요청이 PAID를 읽음 → 그 사이 취소 요청이 CANCELLING으로 바꾸고 환불 진행 → 확정 요청이 CONFIRMED를 덮어쓰고 포인트 적립 → **환불도 되고 판매자 포인트도 적립됨**
+- `confirmOrder`(수동)와 `autoConfirmOrders`(자동 배치) 모두 조건부 `PAID → CONFIRMED`로 바꾼다.
+  - 수동 확정: **1 row를 바꿨을 때만** 같은 트랜잭션에서 포인트를 적립한다. 0 row면 적립하지 않고 400 `ORDER_CANNOT_CONFIRM`(기존 코드)을 반환한다.
+  - 자동 확정: 1-C에서는 조건부 UPDATE만 적용한다. 포인트 적립(1-8)과 건별 트랜잭션 분리(1-17)는 1-D에서 한다.
+- 판매자 User 락(1-9)은 1-D에서 그대로 진행한다.
+
+**알려진 제한(정책)**: 구매자는 구매 확정 전까지 일방적으로 취소(환불)할 수 있다. 실서비스라면 배송 시작 후 제한이나 판매자 동의가 필요하다. CHANGELOG에 기록한다.
 
 ### 1-8. 자동 구매확정 시 판매자 포인트가 적립되지 않음 🔴
 - **문제**: `autoConfirmOrders`는 상태만 CONFIRMED로 바꾸고 포인트 적립과 `PointHistory` 기록을 하지 않는다. 기준 시간도 결제일이 아니라 주문 생성일이다.

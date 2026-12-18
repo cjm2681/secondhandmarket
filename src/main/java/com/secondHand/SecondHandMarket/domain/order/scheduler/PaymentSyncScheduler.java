@@ -44,8 +44,8 @@ public class PaymentSyncScheduler {
     @Scheduled(fixedDelay = 300000)
     public void syncConfirmingOrders() {
 
-        List<PaymentTarget> targets = orderStatusUpdater.findConfirmingBefore(
-                LocalDateTime.now().minus(CONFIRMING_GRACE));
+        List<PaymentTarget> targets = orderStatusUpdater.findStatusBefore(
+                OrderStatus.CONFIRMING, LocalDateTime.now().minus(CONFIRMING_GRACE));
 
         if (targets.isEmpty()) return;
 
@@ -59,6 +59,45 @@ public class PaymentSyncScheduler {
             } catch (Exception e) {
                 // 한 건 실패해도 다음 건 계속 처리 (각 건은 독립 트랜잭션이라 다른 건에 영향 없음)
                 log.error("[배치] 주문 {} 동기화 실패: {}", target.tossOrderId(), e.toString());
+            }
+        }
+    }
+
+    // CANCELLING이 된 지 이만큼 지난 주문만 점검 (1-C)
+    //   토스 취소는 승인과 달리 만료 시간이 없어 짧게 잡을 이유가 없음
+    //   취소 응답을 못 받은 경우 "토스가 아직 처리 중"일 수 있으므로, 처리가 끝났을 만큼 넉넉히 기다린 뒤 판단
+    private static final Duration CANCELLING_GRACE = Duration.ofMinutes(10);
+
+    // 멈춘 CANCELLING 주문 복구 배치 (5분마다) — 1-C
+    //
+    // CANCELLING이 남는 경우: 토스 취소 응답을 못 받음(타임아웃/5xx/처리 중), 토스 환불 후 DB 반영 실패
+    // → 토스 조회로 확정 (판단 규칙: PaymentResultHandler.resolveCancelByLookup)
+    //   CANCELED → 환불 완료 / DONE·404 → PAID 복구 + 관리자 확인 로그 / 그 외 → 유지
+    // 재시도(같은 멱등키로 취소 재요청)는 하지 않음 — 멱등키는 첫 응답을 반복할 뿐이라 결과가 바뀌지 않음
+    //   사용자가 다시 취소를 누르면 새 멱등키로 새 시도가 됨
+    // CONFIRMING 배치와 같이 @Transactional 없이 건별 독립 트랜잭션으로 처리
+    @Scheduled(fixedDelay = 300000)
+    public void syncCancellingOrders() {
+
+        List<PaymentTarget> targets = orderStatusUpdater.findStatusBefore(
+                OrderStatus.CANCELLING, LocalDateTime.now().minus(CANCELLING_GRACE));
+
+        if (targets.isEmpty()) return;
+
+        log.warn("[배치] CANCELLING 상태 주문 {}건 감지 — 환불 동기화 시작", targets.size());
+
+        for (PaymentTarget target : targets) {
+            try {
+                PaymentResultHandler.CancelOutcome outcome =
+                        paymentResultHandler.resolveCancelByLookup(target, true);
+                if (outcome == PaymentResultHandler.CancelOutcome.REVERTED) {
+                    // 사용자가 요청한 환불이 결국 되지 않음 → 관리자 확인 필요
+                    log.error("[배치] 주문 {} 환불되지 않아 PAID로 복구 — 관리자 확인 필요", target.tossOrderId());
+                } else {
+                    log.info("[배치] 주문 {} 환불 동기화 결과: {}", target.tossOrderId(), outcome);
+                }
+            } catch (Exception e) {
+                log.error("[배치] 주문 {} 환불 동기화 실패: {}", target.tossOrderId(), e.toString());
             }
         }
     }
@@ -82,8 +121,18 @@ public class PaymentSyncScheduler {
         log.warn("[자동확정 배치] 대상 주문 {}건 처리 시작", paidOrders.size());
 
         for (Orders order : paidOrders) {
-            order.confirm();
-            log.info("[자동확정 배치] orderId: {} 자동 확정 완료", order.getId());
+            // [1-C] 조건부 UPDATE: 지금도 PAID일 때만 CONFIRMED로
+            //   목록을 읽은 뒤 사용자가 환불을 시작했다면(CANCELLING) 0건 → 확정하지 않음
+            //   (엔티티 방식이면 오래된 PAID를 보고 덮어써서 "환불 + 확정"이 동시에 될 수 있었음)
+            // TODO(1-D): 판매자 포인트 적립(1-8)과 건별 트랜잭션 분리(1-17)
+            Long orderId = order.getId();
+            int updated = orderRepository.updateStatusIf(
+                    orderId, OrderStatus.PAID, OrderStatus.CONFIRMED, LocalDateTime.now());
+            if (updated == 1) {
+                log.info("[자동확정 배치] orderId: {} 자동 확정 완료", orderId);
+            } else {
+                log.info("[자동확정 배치] orderId: {} 상태가 바뀌어 건너뜀", orderId);
+            }
         }
     }
 

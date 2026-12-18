@@ -65,6 +65,24 @@ public interface OrderRepository extends JpaRepository<Orders, Long> {
                        @Param("to") OrderStatus to,
                        @Param("now") LocalDateTime now);
 
+    // 환불 시작: PAID일 때만 CANCELLING으로 바꾸면서, 이번 취소 시도의 멱등키를 함께 저장
+    //   UPDATE orders SET status='CANCELLING', cancel_idempotency_key=:key, updated_at=:now
+    //   WHERE id=:id AND status='PAID'
+    // 상태 변경과 멱등키 저장을 한 문장으로 처리 → "CANCELLING인데 키가 없는" 중간 상태가 생기지 않음
+    // 반환값/clearAutomatically/updatedAt 직접 갱신 이유는 updateStatusIf와 동일
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("""
+        UPDATE Orders o
+        SET o.status = com.secondHand.SecondHandMarket.domain.order.entity.OrderStatus.CANCELLING,
+            o.cancelIdempotencyKey = :key,
+            o.updatedAt = :now
+        WHERE o.id = :id
+          AND o.status = com.secondHand.SecondHandMarket.domain.order.entity.OrderStatus.PAID
+        """)
+    int startCancelling(@Param("id") Long id,
+                        @Param("key") String idempotencyKey,
+                        @Param("now") LocalDateTime now);
+
     boolean existsByBuyerIdAndProductIdAndStatus(
             Long buyerId, Long productId, OrderStatus status);
 

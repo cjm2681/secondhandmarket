@@ -3,6 +3,7 @@ package com.secondHand.SecondHandMarket.domain.order.service;
 import com.secondHand.SecondHandMarket.domain.order.dto.OrderCreateRequest;
 import com.secondHand.SecondHandMarket.domain.order.dto.OrderResponse;
 import com.secondHand.SecondHandMarket.domain.order.dto.PaymentTarget;
+import com.secondHand.SecondHandMarket.domain.order.dto.TossCancelResult;
 import com.secondHand.SecondHandMarket.domain.order.dto.TossConfirmResult;
 import com.secondHand.SecondHandMarket.domain.order.dto.TossPaymentRequest;
 import com.secondHand.SecondHandMarket.domain.order.entity.OrderStatus;
@@ -27,6 +28,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -73,29 +75,50 @@ public class OrderService {
                 .toList();
     }
 
-    // 주문 취소
-    @Transactional
+    // 주문 취소 (결제 전 취소 / 결제 완료 후 환불)
+    //
+    // 흐름 (결제 승인과 같은 구조 — DB 트랜잭션과 토스 호출을 겹치지 않음)
+    //   ① [짧은 트랜잭션] 본인/상태 확인
+    //        READY → 바로 CANCELLED (결제 전이라 토스 호출 없음) → 끝
+    //        PAID  → CANCELLING + 이번 시도의 멱등키 저장 후 커밋
+    //   ② [트랜잭션 없음] 토스 결제 취소 API 호출 (Idempotency-Key 헤더) — 실제 환불
+    //   ③ 판단 (PaymentResultHandler.applyCancelResult)
+    //        200 + CANCELED → 환불 완료
+    //        확실한 거절(4xx) → 토스 조회: CANCELED면 완료, DONE이면 PAID 복구
+    //        무응답/5xx/처리 중 → 토스 조회: CANCELED면 완료, 그 외엔 CANCELLING 유지(배치가 10분 뒤 판단)
+    //
+    // 응답
+    //   환불 완료(또는 결제 전 취소) → 200 주문 정보
+    //   환불 실패 확정(PAID 복구)   → 400 PAYMENT_CANCEL_FAILED
+    //   판단 보류                   → 409 REFUND_IN_PROGRESS
+    //
+    // 이전 코드는 DB 상태만 REFUNDED로 바꾸고 토스에는 요청을 보내지 않아 실제 환불이 되지 않았음
+    //
+    // 알려진 제한(정책): 구매자는 구매 확정 전까지 일방적으로 취소(환불)할 수 있음
+    //   실서비스라면 배송 시작 후 제한이나 판매자 동의가 필요함
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public OrderResponse cancel(Long orderId, Long userId) {
 
-        Orders order = orderRepository.findById(orderId)
-                .orElseThrow(() -> new CustomException(ErrorCode.ORDER_NOT_FOUND));
+        // ① 상태 확인 + 전이
+        OrderStatusUpdater.CancelStart start = orderStatusUpdater.startCancelling(orderId, userId);
 
-        // 본인 주문인지 확인
-        if (!order.getBuyer().getId().equals(userId)) {
-            throw new CustomException(ErrorCode.ORDER_FORBIDDEN);
+        if (start.kind() == OrderStatusUpdater.CancelKind.READY_CANCELLED) {
+            return orderStatusUpdater.buildResponse(orderId);
         }
 
-        Payment payment = paymentRepository.findByOrderId(orderId)
-                .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND));
+        // ② 토스 결제 취소 (전액)
+        TossCancelResult result = tossPaymentService.cancel(
+                start.paymentKey(), "구매자 요청 취소", start.idempotencyKey());
 
-        // 주문 취소 + 환불 처리
-        order.cancel();
-        payment.refund();
+        // ③ 판단 + 상태 반영
+        PaymentResultHandler.CancelOutcome outcome =
+                paymentResultHandler.applyCancelResult(start.target(), result);
 
-        // 상품 상태 → SALE (재판매 가능)
-        order.getProduct().updateStatus(ProductStatus.SALE);
-
-        return OrderResponse.from(order, payment);
+        return switch (outcome) {
+            case REFUNDED -> orderStatusUpdater.buildResponse(orderId);
+            case REVERTED -> throw new CustomException(ErrorCode.PAYMENT_CANCEL_FAILED);
+            case PENDING -> throw new CustomException(ErrorCode.REFUND_IN_PROGRESS);
+        };
     }
 
     // 주문 상세 조회
@@ -258,6 +281,15 @@ public class OrderService {
     }
 
 
+    // 구매 확정 → 판매자에게 포인트 적립
+    //
+    // [1-C] PAID → CONFIRMED를 조건부 UPDATE로 처리 (1-D에서 당겨옴)
+    //   위험: 확정 요청이 PAID를 읽음 → 그 사이 취소 요청이 CANCELLING으로 바꾸고 토스 환불 진행
+    //         → 확정 요청이 오래된 PAID를 기준으로 CONFIRMED를 덮어쓰고 포인트 적립
+    //         → "환불도 되고 판매자 포인트도 적립"되는 사고
+    //   조건부 UPDATE는 "지금 PAID일 때만" 바꾸므로 둘 중 한쪽만 성공함
+    //   포인트 적립은 전이가 1건 성공했을 때만, 같은 트랜잭션 안에서 수행
+    //   (판매자 포인트 동시 적립/출금 lost update 방지용 판매자 락은 1-D에서 추가 예정)
     @Transactional
     public OrderResponse confirmOrder(Long orderId, Long userId) {
         Orders order = orderRepository.findById(orderId)
@@ -268,7 +300,17 @@ public class OrderService {
             throw new CustomException(ErrorCode.ORDER_FORBIDDEN);
         }
 
-        order.confirm();
+        int updated = orderRepository.updateStatusIf(
+                orderId, OrderStatus.PAID, OrderStatus.CONFIRMED, LocalDateTime.now());
+        if (updated == 0) {
+            // PAID가 아님 (이미 확정, 환불 진행 중, 취소됨 등) → 포인트 적립하지 않음
+            throw new CustomException(ErrorCode.ORDER_CANNOT_CONFIRM);
+        }
+
+        // 조건부 UPDATE가 1차 캐시를 비웠으므로(clearAutomatically) 주문을 다시 조회
+        // (이전에 읽은 order는 영속성 컨텍스트에서 분리되어 LAZY 로딩 불가)
+        order = orderRepository.findById(orderId)
+                .orElseThrow(() -> new CustomException(ErrorCode.ORDER_NOT_FOUND));
 
         // 판매자 포인트 적립 (수수료 3% 차감)
         User seller = order.getProduct().getSeller();
