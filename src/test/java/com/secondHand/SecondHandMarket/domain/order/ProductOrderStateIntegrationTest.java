@@ -268,4 +268,68 @@ class ProductOrderStateIntegrationTest {
         assertThat(orderStatusUpdater.completeCancel(paidB)).isTrue();
         assertThat(orderStatus(paidB)).isEqualTo(OrderStatus.CANCELLED);
     }
+
+    // ───────── 보강 (Desktop 최종 검토) ─────────
+
+    @Test
+    void 만료배치와_결제승인이_동시에_와도_한쪽만_이기고_상태가_일관된다() throws Exception {
+        // BEFORE_CHANGE 테스트 계획: "만료 배치와 결제 승인이 동시에 실행되면 결제 쪽이 이긴다(조건부 UPDATE)"
+        //   → 정확히는 "둘 중 먼저 커밋한 쪽만 이기고, 진 쪽은 아무것도 바꾸지 않는다"를 확인
+        User seller = user();
+        User buyer = user();
+        Product product = product(seller, ProductStatus.RESERVED);
+        Long orderId = order(buyer, product, OrderStatus.READY, PaymentStatus.READY);
+        String tossOrderId = orderRepository.findById(orderId).orElseThrow().getTossOrderId();
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        CountDownLatch start = new CountDownLatch(1);
+        Future<Boolean> expire = pool.submit(() -> {
+            start.await();
+            return orderStatusUpdater.expireReady(orderId);
+        });
+        Future<Boolean> confirm = pool.submit(() -> {
+            start.await();
+            try {
+                return !orderStatusUpdater.startConfirming(buyer.getId(), tossOrderId, 10_000L).alreadyPaid();
+            } catch (CustomException e) {
+                return false;   // 만료가 이기면 ORDER_INVALID_STATUS
+            }
+        });
+        start.countDown();
+        boolean expireWon = expire.get();
+        boolean confirmWon = confirm.get();
+        pool.shutdown();
+
+        assertThat(expireWon ^ confirmWon).isTrue();
+        if (confirmWon) {
+            // 결제 승인이 이김 → 주문 CONFIRMING, 상품은 계속 RESERVED (만료가 상품을 풀지 않음)
+            assertThat(orderStatus(orderId)).isEqualTo(OrderStatus.CONFIRMING);
+            assertThat(productStatus(product.getId())).isEqualTo(ProductStatus.RESERVED);
+        } else {
+            // 만료가 이김 → 주문 CANCELLED, 상품 SALE, 승인은 토스 호출 전에 거부됨
+            assertThat(orderStatus(orderId)).isEqualTo(OrderStatus.CANCELLED);
+            assertThat(productStatus(product.getId())).isEqualTo(ProductStatus.SALE);
+        }
+    }
+
+    @Test
+    void 결제완료_처리는_그사이_상품_version이_바뀌어도_실패하지_않는다() {
+        // Desktop 최종 검토 (a): 토스 승인이 끝난 뒤의 상품 SOLD 처리는 version 충돌로 실패하면 안 됨
+        User seller = user();
+        User buyer = user();
+        Product product = product(seller, ProductStatus.RESERVED);
+        Long orderId = order(buyer, product, OrderStatus.CONFIRMING, PaymentStatus.CONFIRMING);
+        Long versionBefore = productRepository.findById(product.getId()).orElseThrow().getVersion();
+
+        // 결제 진행 중에 상품을 수정하는 기능이 생겼다고 가정 → version만 올라감
+        jdbcTemplate.update("UPDATE product SET version = version + 5 WHERE id = ?", product.getId());
+
+        assertThat(orderStatusUpdater.completePayment(orderId, "tgen_AFTER_EDIT")).isTrue();
+
+        Product after = productRepository.findById(product.getId()).orElseThrow();
+        assertThat(orderStatus(orderId)).isEqualTo(OrderStatus.PAID);
+        assertThat(after.getStatus()).isEqualTo(ProductStatus.SOLD);
+        // 벌크 UPDATE지만 version도 올림 → 겹친 엔티티 방식 변경이 충돌을 감지할 수 있음
+        assertThat(after.getVersion()).isEqualTo(versionBefore + 5 + 1);
+    }
 }

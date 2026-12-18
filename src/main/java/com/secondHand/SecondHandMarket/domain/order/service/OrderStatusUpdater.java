@@ -8,8 +8,8 @@ import com.secondHand.SecondHandMarket.domain.order.entity.Payment;
 import com.secondHand.SecondHandMarket.domain.order.repository.OrderRepository;
 import com.secondHand.SecondHandMarket.domain.order.repository.PaymentRepository;
 import com.secondHand.SecondHandMarket.domain.point.service.PointService;
-import com.secondHand.SecondHandMarket.domain.product.entity.Product;
 import com.secondHand.SecondHandMarket.domain.product.entity.ProductStatus;
+import com.secondHand.SecondHandMarket.domain.product.repository.ProductRepository;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
 import lombok.RequiredArgsConstructor;
@@ -19,6 +19,7 @@ import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -48,6 +49,7 @@ public class OrderStatusUpdater {
     private final OrderRepository orderRepository;
     private final PaymentRepository paymentRepository;
     private final PointService pointService;
+    private final ProductRepository productRepository;
 
     // startConfirming 결과
     //   alreadyPaid = true : 이미 PAID (웹훅/배치가 먼저 처리) → 토스를 다시 호출하지 않고 성공 응답
@@ -137,10 +139,9 @@ public class OrderStatusUpdater {
                 .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND))
                 .confirm(paymentKey);   // paymentKey 저장 + PAID + paidAt
 
-        // 상품 SOLD → 다른 사람이 구매 불가 (Dirty Checking)
-        // updateStatusIf가 1차 캐시를 비웠으므로 여기서 조회하는 주문/상품은 DB 최신값
-        Orders order = findOrder(orderId);
-        order.getProduct().updateStatus(ProductStatus.SOLD);
+        // 상품 RESERVED → SOLD (조건부 UPDATE, version + 1)
+        //   토스 승인이 끝난 뒤의 처리라 상품 version 충돌로 실패하면 안 됨 → 엔티티 낙관적 락 대신 조건부 UPDATE
+        changeProductStatus(orderId, EnumSet.of(ProductStatus.RESERVED), ProductStatus.SOLD);
 
         log.info("[결제 완료] orderId: {}", orderId);
         return true;
@@ -165,12 +166,8 @@ public class OrderStatusUpdater {
                 .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND))
                 .fail();   // 돈이 빠지지 않았으므로 REFUNDED가 아니라 CANCELLED
 
-        // 이 주문 때문에 예약(RESERVED)된 상품을 다시 판매중으로
-        // (RESERVED가 아니면 다른 이유로 바뀐 것이므로 건드리지 않음)
-        Product product = findOrder(orderId).getProduct();
-        if (product.getStatus() == ProductStatus.RESERVED) {
-            product.updateStatus(ProductStatus.SALE);
-        }
+        // 이 주문 때문에 예약(RESERVED)된 상품을 다시 판매중으로 (RESERVED일 때만, 조건부 UPDATE)
+        changeProductStatus(orderId, EnumSet.of(ProductStatus.RESERVED), ProductStatus.SALE);
 
         log.info("[결제 실패 처리] orderId: {}", orderId);
         return true;
@@ -269,10 +266,7 @@ public class OrderStatusUpdater {
         paymentRepository.findByOrderId(orderId)
                 .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND))
                 .fail();
-        Product product = findOrder(orderId).getProduct();
-        if (product.getStatus() == ProductStatus.RESERVED) {
-            product.updateStatus(ProductStatus.SALE);
-        }
+        changeProductStatus(orderId, EnumSet.of(ProductStatus.RESERVED), ProductStatus.SALE);
         log.info("[주문 취소] 결제 전 주문 취소({}) - orderId: {}", reason, orderId);
         return true;
     }
@@ -349,11 +343,8 @@ public class OrderStatusUpdater {
                 .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND))
                 .refund();   // 실제로 돈이 나갔다가 돌아갔으므로 REFUNDED
 
-        // 결제 완료로 SOLD가 됐던 상품을 다시 판매중으로
-        Product product = findOrder(orderId).getProduct();
-        if (product.getStatus() == ProductStatus.SOLD || product.getStatus() == ProductStatus.RESERVED) {
-            product.updateStatus(ProductStatus.SALE);
-        }
+        // 결제 완료로 SOLD가 됐던 상품을 다시 판매중으로 (토스 환불이 끝난 뒤라 조건부 UPDATE)
+        changeProductStatus(orderId, EnumSet.of(ProductStatus.SOLD, ProductStatus.RESERVED), ProductStatus.SALE);
 
         log.info("[환불 완료] orderId: {}", orderId);
         return true;
@@ -444,6 +435,15 @@ public class OrderStatusUpdater {
         Payment payment = paymentRepository.findByOrderId(orderId)
                 .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND));
         return OrderResponse.from(order, payment);
+    }
+
+    // 주문 처리에 따른 상품 상태 변경 (ProductRepository.updateStatusForOrder 주석 참고)
+    //   0건이면 상품이 예상과 다른 상태 → 주문 처리는 그대로 진행하고 경고만 남김
+    //   (예: 관리자가 수동으로 바꾼 경우 — 판매자 변경은 진행 중 주문이 있으면 막혀 있음)
+    private void changeProductStatus(Long orderId, java.util.Set<ProductStatus> from, ProductStatus to) {
+        if (productRepository.updateStatusForOrder(orderId, from, to) == 0) {
+            log.warn("[상품 상태] 예상 상태({})가 아니어서 {}로 바꾸지 않음 - orderId: {}", from, to, orderId);
+        }
     }
 
     private Orders findOrder(Long orderId) {

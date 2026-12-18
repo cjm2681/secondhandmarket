@@ -8,6 +8,9 @@ import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 
+import com.secondHand.SecondHandMarket.domain.product.entity.ProductStatus;
+
+import java.util.Collection;
 import java.util.Optional;
 
 public interface ProductRepository extends JpaRepository<Product, Long> {
@@ -64,4 +67,31 @@ public interface ProductRepository extends JpaRepository<Product, Long> {
     @Modifying
     @Query("UPDATE Product p SET p.viewCount = p.viewCount + 1 WHERE p.id = :id AND p.isDeleted = false")
     int increaseViewCount(@Param("id") Long id);
+
+    // 주문 처리(결제 완료/실패, 환불 완료, 만료)에서 쓰는 조건부 상품 상태 변경 — Desktop 최종 검토 (a)
+    //   UPDATE product SET status = :to, version = version + 1
+    //   WHERE id = (그 주문의 상품) AND status IN (:from)
+    //
+    // 왜 엔티티 updateStatus()(낙관적 락)가 아닌가
+    //   이 경로들은 토스 승인/환불이 "이미 끝난 뒤"에 실행됨 → 상품 version 충돌로 실패하면 안 됨
+    //   (돈은 빠졌는데 주문이 CONFIRMING으로 남고 "다른 사용자가 먼저 구매" 안내가 나가는 등)
+    //   판매자 수정 차단(1-11)이 1차 방어선이지만, 앞으로 상품을 수정하는 기능(찜, 끌어올리기 등)이
+    //   하나만 생겨도 같은 문제가 다시 생길 수 있음 → "현재 상태가 from이면 바꾼다"로 version과 무관하게 처리
+    //
+    // version = version + 1을 직접 올리는 이유
+    //   벌크 UPDATE는 @Version을 자동으로 올리지 않음
+    //   올리지 않으면, 이 변경과 겹친 판매자 수정·구매자 예약 등 "엔티티 방식" 변경이 충돌을 감지하지 못하고 덮어씀
+    //   (조회수 UPDATE만 예외로 version을 올리지 않음 — 위 increaseViewCount 참고)
+    //
+    // 반환: 바뀐 행 수 (0 = 상품이 이미 다른 상태 → 호출한 쪽은 경고 로그만 남기고 주문 처리는 계속)
+    @Modifying(clearAutomatically = true, flushAutomatically = true)
+    @Query("""
+        UPDATE Product p
+        SET p.status = :to, p.version = p.version + 1
+        WHERE p.id = (SELECT o.product.id FROM Orders o WHERE o.id = :orderId)
+          AND p.status IN :from
+        """)
+    int updateStatusForOrder(@Param("orderId") Long orderId,
+                             @Param("from") Collection<ProductStatus> from,
+                             @Param("to") ProductStatus to);
 }

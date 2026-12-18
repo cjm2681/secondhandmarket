@@ -1,6 +1,6 @@
 # 수정 예정 사항 (BEFORE_CHANGE)
 
-> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 9회 반영)
+> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 10회 반영)
 > 범위: 백엔드 전체 (프론트엔드는 이후 별도 진행 — 맨 아래 "프론트 후속 작업" 참고)
 > 진행 방식: 그룹 1 → 2 → 3 → 4 순서로 수정하고, 그룹마다 테스트를 실행한 뒤 결과를 보고한다.
 > 결정 사항: PAID 주문 취소 시 **토스 결제취소 API를 호출해 실제로 환불**한다.
@@ -27,7 +27,7 @@
    - CONFIRMING: 기존에 있음.
    - CANCELLING: 신규.
    - 배치와 웹훅은 토스 조회 API 결과만 믿는다.
-4. **결제 실패 처리는 `Orders.failPayment()` 하나로 모은다.**
+4. **결제 실패 처리는 `OrderStatusUpdater.failPayment()` 하나로 모은다.** [개정10 — 구현에 맞게 수정: 조건부 UPDATE가 필요해 엔티티 메서드가 아닌 `OrderStatusUpdater`에 둠]
    - 승인 실패 되돌리기, 웹훅 ABORTED/EXPIRED, 배치 실패 처리가 모두 이 메서드를 쓴다.
 
 ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
@@ -159,7 +159,7 @@
 ### 1-7. PAID 주문 취소 시 실제 환불이 되지 않음 🔴 [개정]
 - **문제**: `cancel()`은 DB 상태만 REFUNDED로 바꾸고 토스에는 아무 요청도 보내지 않는다. READY 취소도 결제를 REFUNDED로 기록한다.
 - **수정 (공통 원칙 1을 따름 — 락을 잡은 채 토스를 호출하지 않는다)**:
-  1. 짧은 트랜잭션: 주문을 락으로 잡고 상태를 검증한다. PAID면 `CANCELLING`으로 바꾸고 커밋한다(락 해제).
+  1. 짧은 트랜잭션: 상태를 검증하고 **조건부 UPDATE `PAID → CANCELLING`**(+ 멱등키 저장)으로 바꾼 뒤 커밋한다. [개정10 — 구현에 맞게 수정: 주문 락을 따로 잡지 않고 조건부 UPDATE가 그 행을 커밋까지 잠금]
   2. 트랜잭션 밖: 토스 취소 API(`POST /v1/payments/{paymentKey}/cancel`)를 호출한다. **`Idempotency-Key` 헤더**를 붙여서, 같은 취소 시도 안에서 중복 요청이 생겨도 이중 취소가 되지 않게 한다.
      - [개정6] **멱등키를 주문마다 고정하면 안 된다.** 첫 취소가 확실한 실패(4xx)로 끝나 PAID로 되돌린 뒤 사용자가 다시 취소하면, 같은 키라서 **15일 동안 첫 실패 응답만 반복**되어 환불할 수 없게 된다.
      - → **CANCELLING으로 바꿀 때마다 새 키(UUID)를 만들어 주문에 저장**한다(`orders.cancel_idempotency_key` 컬럼, nullable — `ddl-auto: update`로 자동 추가). 같은 시도 안에서는 그 키를 다시 쓰고, PAID로 되돌린 뒤 새로 취소하면 새 키를 만든다.
@@ -228,7 +228,7 @@
   - [개정] **판매자의 구매 확정 적립과 출금 신청이 동시에** 일어남 → `user.point` lost update.
   - 출금 승인/거절이 동시에 들어옴 → 이중 처리.
 - **수정**: `@Lock(PESSIMISTIC_WRITE)` 조회 메서드를 추가한다.
-  - `OrderRepository.findByIdForUpdate`: 구매 확정, 취소 1단계
+  - ~~`OrderRepository.findByIdForUpdate`: 구매 확정, 취소 1단계~~ → **[개정8로 대체]** 확정·취소가 조건부 UPDATE라 주문 락은 만들지 않음
   - `UserRepository.findByIdForUpdate`: **포인트가 바뀌는 모든 곳** — 구매 확정 시 **판매자**, 자동 확정 시 판매자, 출금 신청, 출금 거절 환원
   - `WithdrawalRepository.findByIdForUpdate`: 승인, 거절
   - 락을 거는 구간에서는 토스를 호출하지 않는다(공통 원칙 1).
@@ -261,7 +261,7 @@
 - 수동 확정에서 위반이 나면 지금은 500이다. 2-9의 `DataIntegrityViolationException` 핸들러가 생기면 409가 된다.
 
 **(c) 기존 데이터 보정 (개수 비교)**
-- 조회: 2026-08-22 이후 CONFIRMED 주문을 `(판매자, 상품 제목, 적립액)`별로 묶는다. 그리고 `type='EARN' AND description LIKE '판매 정산%' AND description NOT LIKE '%(보정)%'` 내역 수와 비교한다.
+- 조회: **확정 시각(`updated_at`)이** 2026-08-22 이후인 CONFIRMED 주문을 `(판매자, 상품 제목, 적립액)`별로 묶는다(생성일 기준이면 "8월 초 결제 → 8월 23일 이후 자동 확정" 누락 건을 놓침 — 1-D 구현 시 변경). 그리고 `type='EARN' AND description LIKE '판매 정산%' AND description NOT LIKE '%(보정)%'` 내역 수와 비교한다.
 - 비교 금액은 **기존 적립 공식**으로 계산한다.
   - 기존 코드: `fee = (int)(price * 0.03); earn = price - fee` (수수료 기준)
   - 실측: 0원~1억 원 전 구간에서 정수식 `price * 3 / 100`과 결과가 **같았다**(불일치 0건, 2026-12-19 전수 비교) → SQL에서는 `total_price - FLOOR(total_price * 3 / 100)`을 쓴다.
@@ -298,6 +298,7 @@
 - 상품 상태 변경은 **모두 엔티티 `updateStatus()` + Dirty Checking** → `@Version`이 자동으로 올라간다.
   - Product를 바꾸는 JPQL 벌크 UPDATE는 조회수 하나뿐이고, 이것은 의도적으로 version을 올리지 않는다(1-12).
   - → "상품 상태를 바꾸는 벌크 UPDATE에는 version + 1" 규칙은 현재 해당하는 곳이 없다. 앞으로 생기면 지킨다.
+  - [개정10 — Desktop 최종 검토 (a)] 주문 처리 경로(결제 완료·실패, 환불 완료, READY 취소·만료)의 상품 상태 변경은 **조건부 UPDATE(`status IN (:from)`일 때만, `version = version + 1`)**로 바꿨다(`ProductRepository.updateStatusForOrder`). 토스 승인·환불이 끝난 뒤의 처리가 version 충돌로 실패하지 않게 하는 두 번째 방어선이다(첫 번째는 판매자 수정 차단). 엔티티 낙관적 락은 `createReady`의 예약(동시 구매 방지)에만 남긴다.
 - `@SQLRestriction` / `@Where` 같은 소프트 삭제 필터는 없다 → 삭제된 상품이 걸린 주문도 `order.getProduct()`가 정상 동작한다(테스트로 확인).
 - 정산 금액은 `order.getTotalPrice()`(주문 시점 스냅샷) 기준이다.
 
@@ -399,7 +400,7 @@
      - `ddl-auto: update`는 기존 테이블에 유니크 제약을 확실히 추가해 주지 않으므로, **운영 DB에서 실행할 DDL을 따로 작성**한다.
      - [개정3] 엔티티에도 `@Table(uniqueConstraints = @UniqueConstraint(columnNames = {"order_id", "type"}))`를 붙인다. 그래야 로컬/H2(`create-drop`)에서도 같은 제약이 생겨 로컬 테스트가 운영과 같아진다.
   3. 보정 대상을 찾는 **조회 SQL**을 작성한다.
-     - CONFIRMED 주문 중, 같은 판매자의 `type = 'EARN' AND description LIKE '판매 정산%'` 내역(거절 환원 제외)에 해당 상품 제목·금액이 없는 건을 찾는다.
+     - [개정10 — 개정8과 일치시킴] 확정 시각(`updated_at`) 기준 CONFIRMED 주문 중 order_id로 연결된 EARN이 없는 것을 `(판매자, 제목, 적립액)`별로 묶어, `type = 'EARN' AND order_id IS NULL AND description LIKE '판매 정산 - %'`(거절 환원·보정 건 제외) 내역 수와 개수 비교한다. 실제 SQL: `docs/sql/1-18_point_backfill.sql` STEP 3.
   4. 보정 INSERT/UPDATE SQL도 함께 작성한다. **운영 DB에는 직접 실행하지 않고**, 조회 결과를 먼저 보여드린 뒤 확인을 받는다.
 
 ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
@@ -456,6 +457,10 @@
 - 업로드 용량 초과, JSON 파싱 오류, 헤더/파라미터 누락, 타입 불일치, DB 제약 위반 → 400/409 `ApiResponse.fail`.
 - 없는 경로 → 404.
 - 그 외 예상치 못한 예외 → 로그를 남기고 500으로 응답한다.
+
+### 2-14. [개정10·신규] 어드민 기본 계정 비밀번호 공개 🔴
+- **문제**: `src/main/resources/data.sql`에 관리자 계정(`admin@market.com`)의 비밀번호가 주석으로 공개되어 있다. 이 계정은 출금 승인까지 할 수 있다.
+- **수정**: 배포 서버에 이 계정이 있으면 비밀번호를 바꾸고, 저장소의 주석과 평문 비밀번호 흔적을 지운다. dev 시딩용 해시도 개발 전용임을 명시한다. (git 기록에는 남아 있으므로 비밀번호 변경이 핵심)
 
 ### 2-13. [개정3·신규] 에러 응답에 기계가 읽을 수 있는 코드 추가 🟡
 - **문제**: 실패 응답이 `{success, message, data}`뿐이라, 프론트는 HTTP 상태코드와 한국어 메시지 외에는 에러 종류를 구분할 수 없다.

@@ -694,3 +694,76 @@
 - 시각을 당길 때 MySQL `NOW()`가 `2026-12-18 17:24`(UTC)로 나왔다. 앱은 `serverTimezone=Asia/Seoul`로 한국시간을 기록한다.
 - 1-B에서 조건부 UPDATE의 시각을 DB `NOW()`가 아니라 **Java `LocalDateTime.now()`**로 넣기로 한 결정(Desktop 개정4)이 실제로 맞았다. DB `NOW()`였다면 로컬에서 "N분 경과" 판단이 9시간 어긋났다.
 - 운영은 앱과 MySQL 모두 `Asia/Seoul`(사용자 확인). `docs/sql/1-18_point_backfill.sql` STEP 4의 `NOW()`에 대해서는 실행 전 시간대 확인 문구를 추가했다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+# [그룹 1 마무리] 2026-12-19 — Desktop 최종 검토 반영 (배포 전)
+
+## 결제·환불 후 상품 처리를 조건부 UPDATE로 (두 번째 방어선)
+
+**수정한 부분**
+- 신규 `ProductRepository.updateStatusForOrder(orderId, from, to)`
+  - `UPDATE Product SET status = :to, version = version + 1 WHERE id = (그 주문의 상품) AND status IN :from`
+- `OrderStatusUpdater`의 상품 상태 변경 4곳을 엔티티 `updateStatus()`에서 이 메서드로 바꿨다.
+  - `completePayment`: RESERVED → SOLD
+  - `failPayment`, `cancelReady`(구매자 취소·만료·관리자 삭제): RESERVED → SALE
+  - `completeCancel`: SOLD/RESERVED → SALE
+  - 0건이면 경고 로그만 남기고 주문 처리는 계속한다.
+
+**이유 (Desktop 최종 검토 (a))**
+- 판매자 수정 차단(1-11)은 "상품 version을 올리는 모든 경로가 규칙을 지킨다"는 전제에 기댄다. 상품을 수정하는 기능(찜, 끌어올리기 등)이 하나만 새로 생겨도, **토스 승인·환불이 끝난 뒤** 상품 처리가 version 충돌로 실패할 수 있다(돈이 빠진 뒤의 실패라 비용이 크다).
+- 결제·환불 뒤의 상품 처리는 "지금 상태가 예상 상태인가"만 보면 된다. version을 직접 +1 해서, 겹친 엔티티 방식 변경(예약·판매자 변경)은 여전히 충돌을 감지한다.
+- 같은 이유로 결제 완료뿐 아니라 환불 완료·실패·만료에도 같은 방식으로 통일했다. 엔티티 낙관적 락은 `createReady`의 예약(동시 구매 방지)에만 남는다.
+
+**결과**
+- 실제 DB 테스트: 결제 진행 중 상품 version이 바뀌어도(+5) `completePayment`가 성공한다 → 주문 PAID, 상품 SOLD, version은 +6
+- 단위 테스트 `OrderStatusUpdaterTest`가 메모리 객체 대신 저장소 호출(`updateStatusForOrder`)을 검증하도록 바꿨다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 빠졌던 통합 테스트 추가: 만료 배치 vs 결제 승인
+- BEFORE_CHANGE 테스트 계획에 있었는데 1-E에서 빠뜨렸다(Desktop 확인 요청으로 발견).
+- `ProductOrderStateIntegrationTest`: 같은 READY 주문에 `expireReady`와 `startConfirming`을 동시에 실행 → **정확히 한쪽만 이긴다**
+  - 승인이 이기면 CONFIRMING + 상품 RESERVED 유지
+  - 만료가 이기면 CANCELLED + 상품 SALE, 승인은 토스 호출 전에 거부
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## Desktop 확인 요청에 대한 답
+- 쿼리의 DB 시각 함수: JPQL·네이티브 쿼리에 `NOW()`/`CURRENT_TIMESTAMP`가 **없다**. 시각 비교는 전부 Java `LocalDateTime.now()`로 넘긴다. DB `NOW()`는 `data.sql`의 관리자 시드 시각 두 곳뿐이다.
+- `OrderServiceConcurrencyTest`: 1-E 재작성 후에도 통과(100명 동시 → 1명 성공).
+- 게시판 조회수: 1-12 적용됨(`setIfAbsent` + 벌크 UPDATE).
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 문서 정리
+- BEFORE_CHANGE.md에서 구현과 어긋났던 4곳을 고쳤다: 공통 원칙 4(`OrderStatusUpdater.failPayment`), 1-7 1단계(조건부 `PAID → CANCELLING`), 1-9(주문 락은 개정8로 대체), 1-18 조회 조건(확정 시각 기준, 개정8과 일치)
+- 신규 `docs/DEPLOY_CHECKLIST.md`: 배포 전 조회, 배포, 스모크 테스트, **롤백 계획**(CANCELLING 주문이 남아 있으면 예전 코드에서 enum 매핑 500 → 롤백 전 0건 확인)
+- BEFORE_CHANGE 2-14(신규): 어드민 기본 계정 비밀번호가 `data.sql` 주석에 공개됨 → 그룹 2에서 처리
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 테스트 환경 문제 기록
+- 전체 테스트 중 클래스 대부분이 `NoClassDefFoundError`/"Mockito cannot mock"으로 실패했다.
+  - 원인: IntelliJ로 실행 중인 백엔드가 `build/classes`를 클래스패스로 쓰고 있었다. 그 상태에서 `./gradlew clean`을 실행해 서로 산출물을 덮어썼다(1-E 때의 `NoClassDefFoundError`도 같은 원인).
+  - 해결: init 스크립트로 Claude Code의 빌드 출력을 별도 디렉터리로 분리했다 → **109개 전부 통과**. CLAUDE.md 명령어 절에 주의 문구를 추가했다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## [그룹 1 마무리 E2E] 2026-12-19 — 조건부 상품 처리로 바꾼 뒤 결제·환불 재확인
+
+(사용자가 백엔드 재시작 후 gmail 계정으로 실행)
+
+| 동작 | 로그 | DB |
+|---|---|---|
+| 테스트 결제 (주문 398) | `[토스 승인] 응답 200 - status: DONE` → `[결제 완료] orderId: 398` | (결제 직후) 상품 SOLD |
+| 같은 주문 환불 | `[토스 취소] 응답 200 - status: CANCELED` → `[환불 완료] orderId: 398` | 주문 **CANCELLED** / 결제 **REFUNDED**(paymentKey 24자 저장) / 상품 **SALE** |
+
+- `[상품 상태] 예상 상태가 아니어서...` 경고가 없다 → `updateStatusForOrder`가 결제 완료(RESERVED → SOLD)와 환불 완료(SOLD → SALE)에서 각각 1건씩 적용됐다.
+
+**실측하지 못한 것 (배포를 막지 않음 — 둘 다 "판단 불가면 CONFIRMING 유지 → 배치"로 안전하게 처리됨)**
+- E2E ② 결제 거절 카드 직후 토스 조회 상태(ABORTED인지 IN_PROGRESS인지)
+- E2E ⑤ IN_PROGRESS → 10분 뒤 EXPIRED (결제창 인증 후 승인 요청 차단 필요)
+- 근거: 토스 공식 문서. IN_PROGRESS면 사용자는 409를 받고, EXPIRED가 되면 CONFIRMING 배치가 취소 처리한다.
+
+**그룹 1 최종**: 테스트 **109개 전부 통과**(실제 MySQL·Redis, 동시성 통합 테스트 3회 반복). 배포 점검은 `docs/DEPLOY_CHECKLIST.md`.

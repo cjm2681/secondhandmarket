@@ -9,6 +9,7 @@ import com.secondHand.SecondHandMarket.domain.order.repository.PaymentRepository
 import com.secondHand.SecondHandMarket.domain.order.service.OrderStatusUpdater;
 import com.secondHand.SecondHandMarket.domain.product.entity.Product;
 import com.secondHand.SecondHandMarket.domain.product.entity.ProductStatus;
+import com.secondHand.SecondHandMarket.domain.product.repository.ProductRepository;
 import com.secondHand.SecondHandMarket.domain.user.entity.User;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
@@ -19,6 +20,7 @@ import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
 import java.time.LocalDateTime;
+import java.util.EnumSet;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -39,6 +41,10 @@ class OrderStatusUpdaterTest {
     OrderRepository orderRepository;
     @Mock
     PaymentRepository paymentRepository;
+    @Mock
+    ProductRepository productRepository;
+    @Mock
+    com.secondHand.SecondHandMarket.domain.point.service.PointService pointService;
     @InjectMocks
     OrderStatusUpdater orderStatusUpdater;
 
@@ -149,19 +155,20 @@ class OrderStatusUpdaterTest {
 
     @Test
     void 결제완료_전이에_성공하면_토스_paymentKey를_저장하고_상품을_SOLD로() {
-        Orders order = order(OrderStatus.PAID);   // 조건부 UPDATE 후 다시 읽은 상태
         Payment payment = Payment.builder().paymentKey("").amount(50000).build();
         when(orderRepository.updateStatusIf(eq(10L), eq(OrderStatus.CONFIRMING), eq(OrderStatus.PAID), any()))
                 .thenReturn(1);
         when(paymentRepository.findByOrderId(10L)).thenReturn(Optional.of(payment));
-        when(orderRepository.findById(10L)).thenReturn(Optional.of(order));
+        when(productRepository.updateStatusForOrder(10L, EnumSet.of(ProductStatus.RESERVED), ProductStatus.SOLD))
+                .thenReturn(1);
 
         boolean result = orderStatusUpdater.completePayment(10L, "tgen_REAL_KEY");
 
         assertThat(result).isTrue();
         assertThat(payment.getPaymentKey()).isEqualTo("tgen_REAL_KEY");   // 빈 문자열 버그 수정 확인
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.PAID);
-        assertThat(order.getProduct().getStatus()).isEqualTo(ProductStatus.SOLD);
+        // 상품 SOLD는 조건부 UPDATE(RESERVED일 때만, version+1) — 결제 완료 후 version 충돌로 실패하지 않음
+        verify(productRepository).updateStatusForOrder(10L, EnumSet.of(ProductStatus.RESERVED), ProductStatus.SOLD);
     }
 
     @Test
@@ -172,24 +179,24 @@ class OrderStatusUpdaterTest {
 
         assertThat(orderStatusUpdater.completePayment(10L, "tgen_REAL_KEY")).isFalse();
         verify(paymentRepository, never()).findByOrderId(anyLong());
-        verify(orderRepository, never()).findById(anyLong());
+        verify(productRepository, never()).updateStatusForOrder(anyLong(), any(), any());
     }
 
     @Test
     void 결제실패_전이에_성공하면_결제는_CANCELLED_상품은_SALE로() {
-        Orders order = order(OrderStatus.CANCELLED);
         Payment payment = Payment.builder().paymentKey("").amount(50000).status(PaymentStatus.CONFIRMING).build();
         when(orderRepository.updateStatusIf(eq(10L), eq(OrderStatus.CONFIRMING), eq(OrderStatus.CANCELLED), any()))
                 .thenReturn(1);
         when(paymentRepository.findByOrderId(10L)).thenReturn(Optional.of(payment));
-        when(orderRepository.findById(10L)).thenReturn(Optional.of(order));
+        when(productRepository.updateStatusForOrder(10L, EnumSet.of(ProductStatus.RESERVED), ProductStatus.SALE))
+                .thenReturn(1);
 
         boolean result = orderStatusUpdater.failPayment(10L);
 
         assertThat(result).isTrue();
         // 돈이 빠지지 않았으므로 REFUNDED(환불)가 아니라 CANCELLED
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.CANCELLED);
-        assertThat(order.getProduct().getStatus()).isEqualTo(ProductStatus.SALE);
+        verify(productRepository).updateStatusForOrder(10L, EnumSet.of(ProductStatus.RESERVED), ProductStatus.SALE);
     }
 
     // ───────── [1-C] startCancelling: 상태별 취소 허용 범위 ─────────
@@ -242,12 +249,14 @@ class OrderStatusUpdaterTest {
         when(orderRepository.updateStatusIf(eq(10L), eq(OrderStatus.READY), eq(OrderStatus.CANCELLED), any()))
                 .thenReturn(1);
         when(paymentRepository.findByOrderId(10L)).thenReturn(Optional.of(payment));
+        when(productRepository.updateStatusForOrder(10L, EnumSet.of(ProductStatus.RESERVED), ProductStatus.SALE))
+                .thenReturn(1);
 
         OrderStatusUpdater.CancelStart start = orderStatusUpdater.startCancelling(10L, 1L);
 
         assertThat(start.kind()).isEqualTo(OrderStatusUpdater.CancelKind.READY_CANCELLED);
         assertThat(payment.getStatus()).isEqualTo(PaymentStatus.CANCELLED);   // 이전 버그: REFUNDED로 기록
-        assertThat(ready.getProduct().getStatus()).isEqualTo(ProductStatus.SALE);
+        verify(productRepository).updateStatusForOrder(10L, EnumSet.of(ProductStatus.RESERVED), ProductStatus.SALE);
     }
 
     @Test
