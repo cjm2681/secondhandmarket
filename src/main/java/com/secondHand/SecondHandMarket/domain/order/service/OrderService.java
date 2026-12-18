@@ -2,6 +2,8 @@ package com.secondHand.SecondHandMarket.domain.order.service;
 
 import com.secondHand.SecondHandMarket.domain.order.dto.OrderCreateRequest;
 import com.secondHand.SecondHandMarket.domain.order.dto.OrderResponse;
+import com.secondHand.SecondHandMarket.domain.order.dto.PaymentTarget;
+import com.secondHand.SecondHandMarket.domain.order.dto.TossConfirmResult;
 import com.secondHand.SecondHandMarket.domain.order.dto.TossPaymentRequest;
 import com.secondHand.SecondHandMarket.domain.order.entity.OrderStatus;
 import com.secondHand.SecondHandMarket.domain.order.entity.Orders;
@@ -22,6 +24,7 @@ import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
@@ -41,6 +44,8 @@ public class OrderService {
     private final TossPaymentService tossPaymentService;
 
     private final OrderStatusUpdater orderStatusUpdater;
+
+    private final PaymentResultHandler paymentResultHandler;
 
     private final PointHistoryRepository pointHistoryRepository;
 
@@ -199,68 +204,57 @@ public class OrderService {
 
 
 
-    // 2단계: 토스 결제 승인 + 주문 완료
-    // 클라이언트가 토스 결제창에서 결제 완료 후 받은 paymentKey, orderId, amount를 전달
-    @Transactional
+    // 2단계: 토스 결제 승인 (클라이언트가 결제창 인증 후 받은 paymentKey, orderId, amount를 전달)
+    //
+    // 흐름 (공통 설계 원칙 1 — DB 트랜잭션과 토스 호출을 겹치지 않음)
+    //   ① [짧은 트랜잭션] 본인/금액/상태 검증 + READY → CONFIRMING 커밋   (OrderStatusUpdater)
+    //   ② [트랜잭션 없음] 토스 승인 API 호출 — 이 시점에 실제 돈이 빠져나감
+    //   ③ 결과 판단                                                    (PaymentResultHandler)
+    //        승인 응답 200 → status == DONE + 금액 일치일 때만 성공 (가상계좌 등은 200이어도 입금 전)
+    //        오류 응답/응답 없음 → 실패로 단정하지 않고 토스 조회로 실제 상태 확인
+    //          (4xx ALREADY_PROCESSED_PAYMENT는 "이미 승인됨" = 실제로는 성공)
+    //   ④ [짧은 트랜잭션] CONFIRMING → PAID 또는 CANCELLED (조건부 UPDATE)
+    //
+    // 응답
+    //   성공       → 200 주문 정보
+    //   실패 확정  → 400 PAYMENT_CONFIRM_FAILED  (주문 취소, 상품 판매중으로 복구됨)
+    //   판단 보류  → 409 PAYMENT_IN_PROGRESS     (CONFIRMING 유지 → 웹훅/배치가 확정)
+    //
+    // NOT_SUPPORTED: 클래스 기본값(readOnly 트랜잭션)을 끄고 트랜잭션 없이 실행
+    //   → 토스 응답을 기다리는 동안(최대 30초) DB 커넥션/트랜잭션을 붙잡지 않음
+    //   DB 작업은 OrderStatusUpdater의 각 메서드가 자기 트랜잭션으로 짧게 처리
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public OrderResponse confirmPayment(Long buyerId, TossPaymentRequest request) {
 
-        // tossOrderId로 1단계에서 생성해둔 주문 조회
-        Orders order = orderRepository.findByTossOrderId(request.getOrderId())
-                .orElseThrow(() -> new CustomException(ErrorCode.ORDER_NOT_FOUND));
+        // ① 검증 + READY → CONFIRMING
+        OrderStatusUpdater.ConfirmStart start =
+                orderStatusUpdater.startConfirming(buyerId, request.getOrderId(), request.getAmount());
+        PaymentTarget target = start.target();
 
-        // 본인 주문인지 확인 (다른 사람 주문 가로채기 방지)
-        if (!order.getBuyer().getId().equals(buyerId)) {
-            throw new CustomException(ErrorCode.ORDER_FORBIDDEN);
+        // 이미 PAID → 웹훅/배치가 먼저 처리한 것 → 토스를 다시 호출하지 않고 성공 반환
+        if (start.alreadyPaid()) {
+            return orderStatusUpdater.buildResponse(target.orderId());
         }
 
-        // 금액 위변조 방지 핵심 로직
-        // 클라이언트에서 amount를 조작해서 전달해도
-        // DB에 저장된 실제 상품 가격(totalPrice)과 비교하여 차단
-        // 클라이언트 사이드 검증은 개발자 도구로 우회 가능 → 서버 사이드 검증 필수
-        if (order.getTotalPrice() != request.getAmount().intValue()) {
-            throw new CustomException(ErrorCode.PAYMENT_AMOUNT_MISMATCH);
-        }
+        // ② 토스 승인 요청
+        //   금액은 클라이언트 값(request.getAmount())이 아니라 DB에 저장된 주문 금액(totalPrice)
+        //   (①에서 같은지 검증했지만, 실제 청구 금액의 출처를 서버로 고정)
+        TossConfirmResult result = tossPaymentService.confirm(
+                request.getPaymentKey(), target.tossOrderId(), target.totalPrice());
 
-        // 이미 PAID면 웹훅이 먼저 처리한 것 → 그냥 성공 반환
-        if (order.getStatus() == OrderStatus.PAID) {
-            Payment payment = paymentRepository.findByOrderId(order.getId())
-                    .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND));
-            return OrderResponse.from(order, payment);
-        }
+        // ③④ 결과 판단 + 상태 반영
+        PaymentResultHandler.Outcome outcome =
+                (result.type() == TossConfirmResult.Type.APPROVED)
+                        ? paymentResultHandler.applyPaymentInfo(target, result.payment())
+                        // 오류 응답/응답 없음 → 토스 조회로 실제 상태 확인
+                        // (사용자 요청 경로에서는 404여도 즉시 실패시키지 않음 → 배치가 2분 뒤 판정)
+                        : paymentResultHandler.resolveByLookup(target, false);
 
-        // 승인 성공 → 상태 업데이트
-        Payment payment = paymentRepository.findByOrderId(order.getId())
-                .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND));
-
-        // ★ 토스 승인 요청 직전 CONFIRMING으로 변경 후 커밋
-        orderStatusUpdater.markAsConfirming(order, payment);
-
-        // 토스 서버에 최종 승인 요청 (이 시점에 실제 돈이 빠져나감)
-        //    트랜잭션 불일치 위험 지점:
-        //    토스 승인 성공 후 아래 DB 업데이트가 실패하면 롤백되지만
-        //    토스 서버의 결제는 이미 완료된 상태 → 돈은 빠졌는데 DB는 미결제
-        //    해결 방향: CONFIRMING 중간 상태 + 배치 스케줄러 + 웹훅 조합 필요
-        tossPaymentService.confirm(
-                request.getPaymentKey(),
-                request.getOrderId(),
-                request.getAmount()
-        );
-
-        // ★ 테스트용 — 토스 승인 후 DB 업데이트 전에 강제 예외
-//        if (true) {
-//            throw new RuntimeException("테스트: 의도적 실패");
-//        }
-
-
-        // paymentKey 저장 + 상태 PAID로 변경 (Dirty Checking → 자동 UPDATE)
-        payment.confirm(request.getPaymentKey());  // paymentKey 저장 + PAID
-        order.paid();
-
-        // 상품 상태 SOLD로 변경 → 다른 사람이 구매 불가
-        // Dirty Checking으로 자동 UPDATE (별도 save() 불필요)
-        order.getProduct().updateStatus(ProductStatus.SOLD);
-
-        return OrderResponse.from(order, payment);
+        return switch (outcome) {
+            case PAID -> orderStatusUpdater.buildResponse(target.orderId());
+            case FAILED -> throw new CustomException(ErrorCode.PAYMENT_CONFIRM_FAILED);
+            case PENDING -> throw new CustomException(ErrorCode.PAYMENT_IN_PROGRESS);
+        };
     }
 
 

@@ -7,7 +7,6 @@ import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
 import jakarta.persistence.*;
 import lombok.*;
-import org.hibernate.query.Order;
 
 @Entity
 @Table(name = "orders")
@@ -52,15 +51,10 @@ public class Orders extends BaseEntity {
         this.status = OrderStatus.CANCELLED;
     }
 
-    // 결제 완료
-    public void paid() {
-        this.status = OrderStatus.PAID;
-    }
-
-    // 토스 승인 요청 직전 상태 변경
-    public void confirming() {
-        this.status = OrderStatus.CONFIRMING;
-    }
+    // [1-B] 결제 승인 흐름의 상태 전이(READY → CONFIRMING → PAID / CANCELLED)는
+    // 엔티티 메서드가 아니라 OrderRepository.updateStatusIf()(조건부 UPDATE)로만 처리한다.
+    //   사용자 요청·웹훅·배치가 동시에 같은 주문을 건드릴 수 있어서,
+    //   "현재 상태가 X일 때만" 바꾸는 원자적 처리가 필요하기 때문 (OrderStatusUpdater 참고)
 
     // 구매 확정
     public void confirm() {

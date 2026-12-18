@@ -23,6 +23,10 @@ public enum ErrorCode {
     // 500 INTERNAL_SERVER_ERROR → 서버 내부 오류
 
 
+    // 공통
+    // INVALID_INPUT: @Valid 검증 실패 (응답 message는 첫 번째 필드 오류 문구로 대체됨)
+    INVALID_INPUT(HttpStatus.BAD_REQUEST, "입력값 오류입니다"),
+
     // User
     DUPLICATE_EMAIL(HttpStatus.CONFLICT, "이미 사용 중인 이메일입니다"),
     DUPLICATE_NICKNAME(HttpStatus.CONFLICT, "이미 사용 중인 닉네임입니다"),
@@ -84,6 +88,17 @@ public enum ErrorCode {
     ALREADY_PURCHASED(HttpStatus.BAD_REQUEST, "이미 구매한 상품이거나 취소한 상품입니다"),
     PAYMENT_NOT_FOUND(HttpStatus.NOT_FOUND, "결제 정보가 존재하지 않습니다"),
     PRODUCT_CONFLICT(HttpStatus.CONFLICT, "다른 사용자가 먼저 구매했습니다. 다시 시도해주세요"),
+
+    // [1-B] 결제 승인 상태 관련
+    // ORDER_INVALID_STATUS: 결제 승인을 할 수 없는 상태 (취소됨, 이미 확정됨 등)
+    //   예: 주문 취소 후 이전 결제창의 성공 콜백이 늦게 도착한 경우 → 승인하지 않고 거부 (이중 판매 방지)
+    ORDER_INVALID_STATUS(HttpStatus.BAD_REQUEST, "결제를 진행할 수 없는 주문 상태입니다"),
+    // PAYMENT_IN_PROGRESS: 결제 결과를 아직 확정할 수 없는 상태 (CONFIRMING 유지)
+    //   - 같은 주문에 승인 요청이 또 들어온 경우 (더블클릭, 새로고침)
+    //   - 토스 응답을 못 받았거나 결과가 애매해서 배치/웹훅의 확인을 기다리는 경우
+    //   409를 쓰는 이유: 2xx(예: 202)면 axios가 성공으로 처리해 프론트가 "결제 완료"를 띄움
+    //   409면 기존 프론트의 catch → /payment/pending(처리 중) 화면으로 이동해 안전함
+    PAYMENT_IN_PROGRESS(HttpStatus.CONFLICT, "결제를 처리하고 있습니다. 잠시 후 주문 내역에서 확인해주세요"),
 
     // 구매 확정 불가 메세지
     ORDER_CANNOT_CONFIRM(HttpStatus.BAD_REQUEST, "결제 완료 상태에서만 구매 확정이 가능합니다"),

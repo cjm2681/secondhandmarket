@@ -43,26 +43,8 @@ class OrderServiceTest {
     @InjectMocks
     AuthService authService;
 
-    @Test
-    void 금액_위변조_시_예외_발생() {
-        // given
-        Orders order = Orders.builder()
-                .totalPrice(50000)  // DB에 저장된 실제 가격
-                .buyer(User.builder().id(1L).build())
-                .build();
-
-        when(orderRepository.findByTossOrderId(any()))
-                .thenReturn(Optional.of(order));
-
-        TossPaymentRequest request = new TossPaymentRequest(
-                "payKey", "ORDER-XXX", 1L);  // 조작된 금액 1원
-
-        // when + then
-        assertThatThrownBy(() ->
-                orderService.confirmPayment(1L, request))
-                .isInstanceOf(CustomException.class)
-                .hasMessage("결제 금액이 일치하지 않습니다");
-    }
+    // [1-B] 금액 위변조 검증은 OrderStatusUpdater.startConfirming()으로 옮겨짐
+    //   → OrderStatusUpdaterTest.금액_위변조_시_예외_발생() 참고
 
     @Test
     void 본인_상품_구매_시_예외_발생() {

@@ -50,8 +50,8 @@ STOMP 엔드포인트 `/ws-chat`(SockJS). 클라이언트는 `/pub/chat/{roomId}
 ### 주문 & 결제 (토스)
 주문 상태 `READY → CONFIRMING → PAID → CONFIRMED`(또는 `CANCELLED`), 상품 상태 `SALE → RESERVED → SOLD`.
 1. `OrderService.createReady` — 생성한 `tossOrderId`로 READY 주문/결제를 만들고, 가격을 스냅샷하며, 상품을 `RESERVED`로 바꾼다. `Product`에 `@Version`이 있어 동시 예약 시 `PRODUCT_CONFLICT`로 실패한다(`OrderServiceConcurrencyTest` 참고). 같은 구매자/상품의 기존 READY 주문은 먼저 삭제된다.
-2. `OrderService.confirmPayment` — 구매자 본인 여부와 금액(저장된 `totalPrice`와 비교)을 검증한 뒤, 토스 호출 *전에* `OrderStatusUpdater.markAsConfirming`이 `REQUIRES_NEW` 트랜잭션으로 CONFIRMING을 커밋한다. 덕분에 토스 승인 후 DB 업데이트가 실패해도 CONFIRMING 레코드가 남아 감지할 수 있다. 이미 PAID인 주문은 성공으로 반환한다(웹훅이 먼저 처리한 경우).
-3. 정합성 복구: `WebhookController`(`/api/webhook`, permitAll)는 CONFIRMING 주문에 대해서만 토스 `PAYMENT_STATUS_CHANGED`를 처리한다. `PaymentSyncScheduler`는 5분마다 CONFIRMING 주문을 토스에 조회한다(DONE → PAID/SOLD, ABORTED/EXPIRED → CANCELLED/SALE).
+2. `OrderService.confirmPayment` — 트랜잭션 없이(`NOT_SUPPORTED`) 실행되며 DB 트랜잭션과 토스 호출을 겹치지 않는다. ① `OrderStatusUpdater.startConfirming`(REQUIRES_NEW)이 본인·금액(DB `totalPrice`)·상태를 검증하고 조건부 UPDATE로 READY→CONFIRMING 커밋 ② `TossPaymentService.confirm`(DB 금액 전송) ③ `PaymentResultHandler`가 판단: 승인 200이어도 `status==DONE`+금액 일치일 때만 성공, 오류/무응답이면 토스 조회 결과로 판단(4xx `ALREADY_PROCESSED_PAYMENT`도 조회가 DONE이면 성공) ④ `completePayment`/`failPayment`(조건부 UPDATE). 응답: 성공 200, 실패 확정 400 `PAYMENT_CONFIRM_FAILED`, 판단 보류 409 `PAYMENT_IN_PROGRESS`(CONFIRMING 유지). 판단 규칙 표는 `docs/BEFORE_CHANGE.md` 1-4 "[실측 2026-12-18]".
+3. 정합성 복구: 주문 상태 전이는 모두 `OrderRepository.updateStatusIf`(조건부 UPDATE + `updatedAt = :now`)로만 한다 — 사용자 요청·웹훅·배치가 동시에 처리해도 한쪽만 이긴다. `WebhookController`(`/api/webhook`, permitAll)는 payload의 status를 믿지 않고 토스 조회로 재확인하며 항상 200을 반환한다. `PaymentSyncScheduler.syncConfirmingOrders`는 5분마다 CONFIRMING이 된 지 2분 지난 주문을 건별 트랜잭션으로 토스 조회해 확정한다(토스 404 "결제 없음"을 실패로 보는 것은 배치에서만).
 4. 취소/실패 시 상품은 `SALE`로 복구된다.
 5. `confirmOrder`(구매 확정) → CONFIRMED로 바꾸고 판매자에게 수수료 3%를 뺀 포인트를 적립하며 `PointHistory`를 기록한다. `PaymentSyncScheduler.autoConfirmOrders`는 7일 지난 PAID 주문을 매일 03:00에 자동 확정한다.
 6. `PointService`: 출금 신청 시 포인트를 차감하고, 관리자가 승인/거절한다(거절 시 포인트 환원). 모든 변동은 `PointHistory`에 기록된다(차감은 음수).

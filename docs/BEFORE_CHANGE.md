@@ -1,6 +1,6 @@
 # 수정 예정 사항 (BEFORE_CHANGE)
 
-> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 5회 반영)
+> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 6회 반영)
 > 범위: 백엔드 전체 (프론트엔드는 이후 별도 진행 — 맨 아래 "프론트 후속 작업" 참고)
 > 진행 방식: 그룹 1 → 2 → 3 → 4 순서로 수정하고, 그룹마다 테스트를 실행한 뒤 결과를 보고한다.
 > 결정 사항: PAID 주문 취소 시 **토스 결제취소 API를 호출해 실제로 환불**한다.
@@ -18,6 +18,9 @@
    - 이유: `Orders`에는 `@Version`이 없어서 엔티티 저장 방식이면 오래된 상태로 덮어쓰게 된다.
    - [개정3] **벌크 UPDATE는 `@LastModifiedDate`가 동작하지 않는다**(영속성 컨텍스트를 거치지 않음). 배치는 "N분 지난 CONFIRMING/CANCELLING"을 `updatedAt` 기준으로 판단하므로, **조건부 UPDATE 쿼리에 `o.updatedAt = :now`를 직접 넣는다.** 별도 `statusChangedAt` 컬럼은 두지 않는다. `Orders`는 상태 외에 나중에 바뀌는 필드가 없어서 `updatedAt`이 곧 상태 변경 시각이다.
      - 넣지 않으면 생기는 일: 13:00 생성 → 13:20 CONFIRMING 전환(`updatedAt`은 13:00 그대로) → 배치가 "20분 지난 CONFIRMING"으로 보고, 토스 승인이 진행 중인데 끼어든다.
+   - [개정6] **CONFIRMING에서 나가는 전이도 조건부로 한다.** CONFIRMING 주문을 건드리는 곳이 사용자 요청, 웹훅, 배치 세 군데이고, 웹훅은 대기 시간 없이 바로 들어온다.
+     - `CONFIRMING → PAID`, `CONFIRMING → CANCELLED`(`failPayment`)도 `WHERE status = 'CONFIRMING'` 조건부 UPDATE(+ `updatedAt = :now`)로 처리한다.
+     - 영향 받은 row가 0이면 다른 경로가 이미 처리한 것이므로 결제·상품은 건드리지 않는다.
    - [개정4] `:now`는 DB의 `NOW()`가 아니라 **Java에서 `LocalDateTime.now()`로 넘긴다.** `@LastModifiedDate`도 Java 시간을 쓰므로 기준이 같아야 한다. 지금은 백엔드와 MySQL 컨테이너가 둘 다 `TZ=Asia/Seoul`이지만, 한쪽만 바뀌면 "N분 경과" 판단이 어긋난다.
    - 같은 트랜잭션에서 벌크 UPDATE 뒤에 엔티티를 다시 읽는 경우에는 `@Modifying(clearAutomatically = true)`도 함께 쓴다. 그래야 오래된 1차 캐시 값을 읽지 않는다.
 3. **중간 상태에는 반드시 복구 배치가 있다.**
@@ -64,6 +67,80 @@
   - 조회 결과가 명확한 실패일 때만 되돌린다. 되돌리는 작업은 `OrderStatusUpdater`(REQUIRES_NEW)가 조건부로 처리한다.
   - **승인 전 결제의 조회 응답(404인지, `IN_PROGRESS`/`READY` 등 상태값인지)은 추측으로 정하지 않는다.** 구현 전에 토스 테스트 키로 실제 응답을 확인하고, 그 결과를 CHANGELOG에 남긴다. "N분 경과 + 특정 응답이면 실패" 규칙도 실측한 뒤에 정한다.
 
+#### [실측 2026-12-18] 토스 테스트 키로 확인한 응답 + 공식 문서 → 1-4·1-7·1-17 판단 규칙 확정안
+
+**직접 호출해서 확인한 것** (테스트 키, curl)
+
+| 요청 | 응답 |
+|---|---|
+| 결제창을 거치지 않은 orderId 조회 `GET /v1/payments/orders/{orderId}` | **404 `NOT_FOUND_PAYMENT`** "존재하지 않는 결제 정보 입니다." |
+| 존재하지 않는 paymentKey로 승인 `POST /v1/payments/confirm` | **404 `NOT_FOUND_PAYMENT`** |
+| 존재하지 않는 paymentKey로 취소 `POST /v1/payments/{key}/cancel` (멱등키 포함) | **404 `NOT_FOUND_PAYMENT`** |
+
+**공식 문서로 확인한 것** (docs.tosspayments.com — 오류 코드 / Payment 객체 / 멱등키)
+- 결제 상태:
+  - `READY`(인증 전), `IN_PROGRESS`(인증 완료, 승인 대기), `DONE`(승인 완료)
+  - `CANCELED`(전액 취소), `PARTIAL_CANCELED`(부분 취소), `ABORTED`(승인 실패), `EXPIRED`(유효시간 경과)
+  - `WAITING_FOR_DEPOSIT`(가상계좌 입금 대기)
+- **인증 후 10분 안에 승인하지 않으면 `IN_PROGRESS` → `EXPIRED`**로 바뀐다.
+- 승인 API 오류:
+  - `400 ALREADY_PROCESSED_PAYMENT`(이미 처리된 결제), `400 PROVIDER_ERROR`(일시 오류, 재시도 권장)
+  - `403 REJECT_CARD_PAYMENT`(한도 초과/잔액 부족)
+  - 500대: `FAILED_PAYMENT_INTERNAL_SYSTEM_PROCESSING`, `FAILED_INTERNAL_SYSTEM_PROCESSING`, `FAILED_CARD_COMPANY_RESPONSE`, `UNKNOWN_PAYMENT_ERROR`
+- 취소 API 오류: `400 ALREADY_CANCELED_PAYMENT`(이미 취소됨), `404 NOT_FOUND_PAYMENT`
+- 조회 API 오류: `404 NOT_FOUND_PAYMENT`, `404 NOT_FOUND_PAYMENT_SESSION`(세션 만료)
+- **멱등키**:
+  - 같은 키로 다시 요청하면 실제 처리를 하지 않고 **첫 요청과 같은 응답**을 준다. 첫 요청이 실패였다면 실패 응답이 그대로 다시 온다.
+  - 키는 15일 동안 유효하다.
+  - 첫 요청이 아직 처리 중이면 `409 IDEMPOTENT_REQUEST_PROCESSING`이 온다(다시 요청해서 확인하라고 안내됨).
+  - 모든 POST API에서 쓸 수 있고, GET은 원래 멱등이다.
+  - → Desktop의 지적이 맞다. **같은 키로 재시도해도 결과가 바뀌지 않으므로, 의미가 있는 것은 응답을 못 받았을 때(타임아웃)와 409 처리 중일 때뿐이다.**
+
+**실측하지 못한 것**
+- 실제 결제창 인증을 거친 `IN_PROGRESS` 결제의 조회 응답, 이중 승인 시 `ALREADY_PROCESSED_PAYMENT`, 이중 취소 시 `ALREADY_CANCELED_PAYMENT`는 브라우저 결제창이 필요해서 curl로는 재현할 수 없다.
+- 위 내용은 공식 문서를 근거로 한다. 1-B 구현 후 로컬에서 결제창으로 **E2E 확인**을 권장한다(아래 확정안 마지막 줄).
+
+**→ 판단 규칙 확정안 (승인 실패 시 / CONFIRMING 배치 / 웹훅 공통)**
+
+승인 요청이 어떤 이유로든 실패하거나(4xx/5xx/타임아웃) 배치·웹훅이 CONFIRMING 주문을 점검할 때, `GET /v1/payments/orders/{tossOrderId}` 조회 결과로 결정한다.
+
+| 조회 결과 | 처리 | 근거 |
+|---|---|---|
+| `DONE` + 금액 일치 | **성공** 처리(PAID/SOLD, 조회된 paymentKey 저장) | `ALREADY_PROCESSED_PAYMENT` 함정 해결 |
+| `DONE` + 금액 불일치 | 처리하지 않음, `log.error`(관리자 확인) | 복구 경로 방어 |
+| `ABORTED` / `EXPIRED` / `CANCELED` | `failPayment()` → CANCELLED, 상품 SALE | 확정된 실패 |
+| `404 NOT_FOUND_PAYMENT` | **배치에서만** `failPayment()`. 사용자 요청 경로에서는 409 `PAYMENT_IN_PROGRESS`로 응답하고, 배치가 2분 뒤에 판정한다 [개정6] | 토스에 이 주문의 결제 자체가 없음 → 돈이 빠졌을 수 없음 (실측). 단, 404는 "우리가 조회에 쓰는 orderId가 결제창에 넘긴 값과 다를 때(형식 버그)"에도 나온다 → 즉시 실패 처리하지 않고, E2E ①에서 정상 결제 후 조회가 `DONE`인지 반드시 확인한다(404 규칙 전체의 전제) |
+| `IN_PROGRESS` / `READY` | CONFIRMING 유지 → 배치가 다시 확인(10분 뒤 토스가 `EXPIRED`로 바꾸면 그때 실패 처리) | 일시 오류(`PROVIDER_ERROR` 등)로 승인만 안 된 상태 |
+| 조회 자체 실패(타임아웃/5xx/`NOT_FOUND_PAYMENT_SESSION` 등) | CONFIRMING 유지 → 배치 | 판단 불가 |
+| [개정6] **표에 없는 상태** (`WAITING_FOR_DEPOSIT`, `PARTIAL_CANCELED` 등) | CONFIRMING 유지 + `log.error`(관리자 확인) | 정의하지 않은 상태를 성공이나 실패로 추측하지 않는다 |
+
+- [개정6] **승인 API가 200을 돌려줘도 응답 본문의 `status == DONE`이고 `totalAmount == totalPrice`일 때만 성공**으로 처리한다.
+  - 가상계좌는 승인이 200이어도 `WAITING_FOR_DEPOSIT`(입금 전)이다. "200이면 성공"이면 입금 없이 PAID/SOLD가 된다.
+  - 200이지만 DONE이 아니면 위 표의 해당 행대로 처리한다.
+  - 프론트 확인 결과(`ProductDetailPage.jsx`): `requestPayment('카드', ...)`로 **카드만** 연다. 하지만 클라이언트 코드는 조작할 수 있으므로 백엔드 검증은 필수다.
+- [개정6] 토스 승인 요청에 넘기는 `amount`는 클라이언트 값이 아니라 **DB의 `totalPrice`**로 한다(지금은 검증 후 `request.getAmount()`를 넘기고 있음 — 값은 같지만 출처를 서버로 고정).
+
+- 배치는 `updatedAt`(CONFIRMING 전환 시각)에서 **2분 이상 지난** CONFIRMING만 점검한다. 사용자 요청이 아직 토스 승인을 기다리는 중(요청 타임아웃 30초)인 주문에 배치가 끼어들지 않게 하기 위해서다.
+  - 404 판정도 이 대기 시간이 지난 뒤에만 적용한다.
+- 사용자 응답:
+  - 성공 → 200
+  - 실패 확정 → 400 `PAYMENT_CONFIRM_FAILED`
+  - CONFIRMING 유지 → 409 `PAYMENT_IN_PROGRESS`
+- 취소(1-7, 1-C 단계)도 같은 표를 쓴다.
+  - `CANCELED`면 완료.
+  - `DONE`이면 PAID로 되돌리고 `log.error`.
+  - 조회 실패면 CANCELLING 유지.
+  - [개정6] **재시도는 하지 않는다**(1-17과 통일). 멱등키는 취소 시도마다 새로 만든다(1-7 참고). 그래서 사용자가 다시 취소를 누르는 것이 곧 재시도가 된다.
+- 구현 후 E2E (결과는 CHANGELOG에 남긴다):
+  - ① 정상 결제 → **조회 API가 `DONE`을 돌려주는지** 확인 (404 규칙의 전제)
+  - ② 결제 중 실패 카드
+  - ③ [개정6] 이중 승인: ①의 실제 paymentKey/orderId/amount로 confirm을 curl로 한 번 더 → `ALREADY_PROCESSED_PAYMENT` 확인. (새로고침은 우리 서버가 409/200으로 먼저 걸러서 토스까지 가지 않으므로 curl로 확인한다)
+  - ④ [개정6] 이중 취소: 그 결제를 curl로 2번 취소 → `ALREADY_CANCELED_PAYMENT` 확인. 같은 키/다른 키로 멱등키 동작도 확인한다.
+  - ⑤ [개정6] IN_PROGRESS: 결제창 인증까지만 하고 성공 URL에서 confirm 요청을 막는다(개발자도구 요청 차단). 그 상태로 조회 → `IN_PROGRESS`, 10분 뒤 → `EXPIRED` 확인.
+- [개정6] 알려진 동작:
+  - `IN_PROGRESS`로 CONFIRMING이 유지되면 사용자는 다시 승인할 수 없다(409). 토스가 10분 뒤 `EXPIRED`로 바꾸면 배치가 취소하고, 사용자는 처음부터 다시 구매하면 된다. 돈은 빠지지 않으므로 안전하고 드문 경우다.
+  - 금액 불일치로 CONFIRMING이 남으면 배치가 5분마다 같은 `log.error`를 남긴다. 발생 가능성이 거의 없어 지금은 그대로 둔다.
+
 ### 1-5. 결제 실패 복구 코드가 항상 예외로 실패 🔴
 - **문제**: `Orders.cancel()`은 PAID/READY만 허용하는데, 웹훅과 배치는 **CONFIRMING** 주문에 `cancel()`을 호출한다.
 - **시나리오**: 토스 결과가 ABORTED/EXPIRED → `ORDER_CANNOT_CANCEL` 예외 → 웹훅은 500(토스 계속 재전송), 배치는 매번 실패 → 주문과 상품이 잠긴 채 남는다.
@@ -83,7 +160,9 @@
 - **문제**: `cancel()`은 DB 상태만 REFUNDED로 바꾸고 토스에는 아무 요청도 보내지 않는다. READY 취소도 결제를 REFUNDED로 기록한다.
 - **수정 (공통 원칙 1을 따름 — 락을 잡은 채 토스를 호출하지 않는다)**:
   1. 짧은 트랜잭션: 주문을 락으로 잡고 상태를 검증한다. PAID면 `CANCELLING`으로 바꾸고 커밋한다(락 해제).
-  2. 트랜잭션 밖: 토스 취소 API(`POST /v1/payments/{paymentKey}/cancel`)를 호출한다. **`Idempotency-Key` 헤더**(주문별 고정값)를 붙여서, 재시도해도 이중 취소가 되지 않게 한다.
+  2. 트랜잭션 밖: 토스 취소 API(`POST /v1/payments/{paymentKey}/cancel`)를 호출한다. **`Idempotency-Key` 헤더**를 붙여서, 같은 취소 시도 안에서 중복 요청이 생겨도 이중 취소가 되지 않게 한다.
+     - [개정6] **멱등키를 주문마다 고정하면 안 된다.** 첫 취소가 확실한 실패(4xx)로 끝나 PAID로 되돌린 뒤 사용자가 다시 취소하면, 같은 키라서 **15일 동안 첫 실패 응답만 반복**되어 환불할 수 없게 된다.
+     - → **CANCELLING으로 바꿀 때마다 새 키(UUID)를 만들어 주문에 저장**한다(`orders.cancel_idempotency_key` 컬럼, nullable — `ddl-auto: update`로 자동 추가). 같은 시도 안에서는 그 키를 다시 쓰고, PAID로 되돌린 뒤 새로 취소하면 새 키를 만든다.
      - [개정4] 멱등키는 보통 "같은 키로 다시 요청하면 **첫 요청의 응답을 그대로** 돌려주는" 방식이다. 그렇다면 첫 요청이 실패로 기록된 경우 같은 키로 재시도해도 같은 실패만 돌아온다. 재시도가 의미 있는 건 타임아웃처럼 응답을 못 받은 경우뿐이다.
      - **구현 전에 토스 공식 문서로 멱등키의 동작(키 유효기간, 첫 요청이 처리 중일 때의 응답 등)을 확인**하고 CHANGELOG에 남긴다.
   3. 짧은 트랜잭션:
@@ -176,7 +255,7 @@
 - **[신규] 멈춘 CANCELLING 복구 배치**: CANCELLING도 CONFIRMING처럼 중간에 멈출 수 있다(토스 취소는 성공했는데 DB 반영 실패, 응답이 애매한 경우 등). 일정 시간(예: 10분)이 지난 CANCELLING 주문은 토스 조회로 확인한다.
   - `CANCELED` → CANCELLED / REFUNDED / 상품 SALE
   - (CONFIRMING 복구에서 `DONE`으로 처리할 때는 1-6의 금액 검증을 거친다.)
-  - [개정4] 아직 `DONE` → **1-7과 같은 규칙으로 PAID로 되돌리고 `log.error`**(관리자 확인 대상)로 남긴다. 자동 재시도는 하지 않는다(멱등키는 첫 응답을 반복할 수 있어 재시도해도 결과가 바뀌지 않고, 무한 재시도 위험도 있다).
+  - [개정4·6] 아직 `DONE` → **1-7과 같은 규칙으로 PAID로 되돌리고 `log.error`**(관리자 확인 대상)로 남긴다. 자동 재시도는 하지 않는다(멱등키는 첫 응답을 반복할 수 있어 재시도해도 결과가 바뀌지 않고, 무한 재시도 위험도 있다).
     - 사용자에게는 "취소가 처리되지 않았다"는 결과가 되므로, 관리자가 로그로 확인할 수 있어야 한다.
   - 판단 불가 → `log.error`로 관리자 확인 대상으로 남긴다.
 
@@ -335,6 +414,7 @@
 ## 배포 시 주의
 - 새 컬럼: `point_history.order_id`. `ddl-auto: update`로 컬럼은 자동 추가되지만, **유니크 제약은 수동 DDL로 실행**한다(1-18).
 - 새 enum 값: `OrderStatus.CANCELLING`. `orders.status`는 `VARCHAR(20)`이라 문제없다.
+- [개정6] 새 컬럼: `orders.cancel_idempotency_key`(nullable, 1-C). `ddl-auto: update`로 자동 추가된다.
 - 토큰 `type` 호환 코드: 배포 후 7일이 지난 다음 배포에서 제거한다(2-1).
 - 보정 SQL: 운영 DB에서 조회 결과를 먼저 확인받은 뒤 실행한다(1-18).
 - [개정4] 클라이언트 IP: 백엔드는 nginx가 덮어쓰는 `X-Real-IP`에 의존한다(1-12). 서버 nginx.conf의 `proxy_set_header X-Real-IP $remote_addr;`를 지우지 않는다. nginx 앞에 CDN이나 로드밸런서를 추가하면 IP 추출 방식을 다시 검토한다. (nginx.conf는 저장소에 없고 서버에만 있다.)

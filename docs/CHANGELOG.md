@@ -173,3 +173,154 @@
 - 동시성 테스트: 100명 동시 예약 → 1명 성공, 99명 실패.
 - 동시성 테스트만 한 번 더 실행(`--rerun-tasks`)해도 통과했다. 이제 반복 실행할 수 있다.
 - 참고: 수정 전 실행에서 남은 `seller@test.com`, `buyer1~100@test.com` 회원과 상품·주문 데이터는 로컬 DB에 그대로 있다. 사용자 DB라서 임의로 지우지 않았다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+# [그룹 1-B] 2026-12-18 — 결제 승인 흐름 (2-13, 1-3, 1-5, 1-6, 1-2, 1-4, 1-17 CONFIRMING 쪽)
+
+## 사전 실측 (토스 테스트 키 + 공식 문서)
+- 결제창을 거치지 않은 주문을 조회·승인·취소하면 셋 다 `404 NOT_FOUND_PAYMENT`가 왔다(curl로 직접 확인).
+- 공식 문서로 확인한 것
+  - 결제 상태값과 의미: 인증 후 10분 안에 승인하지 않으면 `IN_PROGRESS → EXPIRED`
+  - `400 ALREADY_PROCESSED_PAYMENT`(이미 처리된 결제), `400 ALREADY_CANCELED_PAYMENT`(이미 취소된 결제)
+  - 멱등키: 같은 키로 재요청하면 첫 응답을 그대로 돌려주고, 키는 15일 동안 유효
+- 위 결과로 판단 규칙 표를 확정했다(BEFORE_CHANGE.md 1-4 "[실측 2026-12-18]"). Desktop 크로스체크(개정6)도 반영했다.
+- 결제창 인증이 필요한 경우(IN_PROGRESS, 이중 승인/이중 취소)는 curl로 재현할 수 없다. 공식 문서를 근거로 구현했고, E2E로 확인할 예정이다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 2-13. 실패 응답에 `code` 필드 추가
+
+**수정한 부분**
+- `ApiResponse`: `code` 필드를 추가했다(`@JsonInclude(NON_NULL)`). `fail(ErrorCode)`와 `fail(ErrorCode, message)`를 추가하고, 기존 `fail(String)`은 제거했다.
+- `GlobalExceptionHandler`: CustomException, @Valid 실패, 낙관적 락 핸들러가 모두 `code`를 담도록 했다. @Valid 실패는 code `INVALID_INPUT`, message는 필드 오류 문구다.
+- `ErrorCode`: `INVALID_INPUT`(400), `ORDER_INVALID_STATUS`(400), `PAYMENT_IN_PROGRESS`(409)를 추가했다.
+
+**이유**
+- 프론트가 에러 종류를 구분할 근거가 한국어 메시지 문자열밖에 없었다. 특히 결제의 "확실한 실패"와 "처리 중"을 구분할 수 없었다.
+- "처리 중"을 409로 정한 이유: 2xx(202)로 보내면 axios가 성공으로 처리해서 프론트가 "결제가 완료되었습니다!"를 띄운다. 409면 지금 프론트의 catch → `/payment/pending` 흐름이 그대로 맞게 동작하므로, 백엔드만 먼저 배포해도 안전하다.
+
+**결과**
+- 실패 응답 예: `{"success":false,"code":"PAYMENT_IN_PROGRESS","message":"...","data":null}`
+- 성공 응답에는 `code`가 없다(기존 형식 그대로).
+- `JwtFilter`의 직접 응답과 그룹 2에서 추가할 예외 핸들러에도 `code`를 넣을 예정이다(그룹 2).
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-3 / 1-4 / 1-5 / 1-6. 결제 승인 흐름 재구성
+
+**수정한 부분**
+- `OrderService.confirmPayment()`: `@Transactional(propagation = NOT_SUPPORTED)`로 바꿨다. 흐름은 다음과 같다.
+  1. `OrderStatusUpdater.startConfirming()` [짧은 트랜잭션]
+     - 본인 주문 / 금액(DB `totalPrice` 기준) / 상태를 검증한다.
+     - 조건부 UPDATE로 READY → CONFIRMING 전환한다.
+  2. `TossPaymentService.confirm()` [트랜잭션 없음]
+     - 금액은 클라이언트 값이 아니라 **DB `totalPrice`**를 보낸다.
+  3. 결과 판단
+     - 승인 응답 200 → `PaymentResultHandler.applyPaymentInfo()`(status·금액 확인)
+     - 오류 응답 / 응답 없음 → `resolveByLookup()`(토스 조회 후 판단)
+  4. `OrderStatusUpdater.completePayment()` / `failPayment()` [짧은 트랜잭션, 조건부 UPDATE]
+  - 응답: 성공 200 / 실패 확정 400 `PAYMENT_CONFIRM_FAILED` / 보류 409 `PAYMENT_IN_PROGRESS`
+- 신규 `PaymentResultHandler`: 판단 규칙 표를 그대로 구현했다.
+  - 사용자 요청·웹훅·배치가 이 판단 로직 하나를 공유한다.
+  - 404는 `failIfNotFound`가 true(배치)일 때만 실패로 처리한다.
+- `OrderStatusUpdater` 재작성: 상태 전이 메서드 `startConfirming`, `completePayment`, `failPayment`를 두었다.
+  - 모두 REQUIRES_NEW이고 `OrderRepository.updateStatusIf()` 조건부 UPDATE를 쓴다.
+  - 0건 갱신이면 다른 경로가 이미 처리한 것이므로 결제·상품을 건드리지 않는다.
+  - 조회용 메서드도 추가했다: `currentStatus`, `findConfirmingBefore`, `findConfirming`, `buildResponse`
+- `OrderRepository.updateStatusIf(id, from, to, now)` 추가
+  - `UPDATE ... SET status = :to, updatedAt = :now WHERE id = :id AND status = :from`
+  - `@Modifying(clearAutomatically = true, flushAutomatically = true)`
+  - `now`는 Java `LocalDateTime.now()`로 넘긴다(`@LastModifiedDate`와 기준 통일).
+- `OrderRepository`: `findByStatus`(fetch join, 배치 전용)를 `findByStatusAndUpdatedAtBefore`로 교체했다.
+- `TossPaymentService` 재작성
+  - `confirm()`은 `TossConfirmResult`(APPROVED / REJECTED / NO_RESPONSE)를 반환한다.
+  - `getPayment()`는 `TossLookupResult`(FOUND / NOT_FOUND / UNAVAILABLE)를 반환한다. 404 중에서도 `NOT_FOUND_PAYMENT` 코드일 때만 NOT_FOUND로 본다.
+  - JSON은 자체 생성한 **Jackson 3 `JsonMapper`**로 파싱하고 생성한다. 문자열 `indexOf` 파싱과 문자열 포맷팅 요청 본문을 없앴다.
+  - 오류 시 로그에는 code/message만 남긴다(응답 본문 전체는 남기지 않음).
+- 신규 DTO
+  - `TossPaymentInfo`(status, paymentKey, totalAmount, orderId)
+  - `TossConfirmResult`, `TossLookupResult`
+  - `PaymentTarget`(트랜잭션 밖으로 전달하는 주문 스냅샷)
+- `Payment.fail()`(→ CANCELLED)을 추가하고, 쓰이지 않던 `Payment.paid()`를 제거했다.
+- `Orders.paid()` / `confirming()`을 제거했다. 상태 전이는 조건부 UPDATE로만 한다는 주석을 남겼다. 쓰지 않던 import `org.hibernate.query.Order`도 제거했다.
+- 계획 변경: 1-5에서 계획한 "`Orders.failPayment()` 엔티티 메서드" 대신, 결제 실패 처리를 **`OrderStatusUpdater.failPayment()` 하나**로 모았다. 조건부 UPDATE가 필요해서(공통 원칙 2·개정6) 엔티티 메서드로는 구현할 수 없었다.
+
+**이유**
+- 1-3: 상태를 PAID인지만 확인해서, 취소된 주문에도 토스 승인과 SOLD 처리가 진행됐다(이중 판매).
+- 1-4: 토스 승인이 실패해도 되돌리는 코드가 없었다. 또 4xx를 실패로 단정하면 `ALREADY_PROCESSED_PAYMENT`(실제로는 성공)를 취소하는 함정이 있었다.
+- 1-5: `Orders.cancel()`이 CONFIRMING을 허용하지 않아서 웹훅·배치의 실패 복구가 **한 번도 동작하지 않았다**.
+- 1-6: 배치가 DONE을 복구할 때 `payment.confirm(payment.getPaymentKey())`로 **빈 paymentKey**를 저장했다. 이렇게 복구된 주문은 환불할 수 없었다.
+- 승인 응답이 200이어도 가상계좌는 `WAITING_FOR_DEPOSIT`(입금 전)이다. "200이면 성공"이면 입금 없이 SOLD가 된다(Desktop 개정6).
+- 토스 호출(최대 30초) 동안 DB 트랜잭션을 잡고 있었다.
+
+**결과**
+- 결제 결과는 "토스가 실제로 확정한 상태"로만 결정된다. 판단할 수 없으면 CONFIRMING으로 두고 웹훅·배치가 확정한다.
+- 사용자 요청·웹훅·배치가 동시에 같은 주문을 처리해도 한 곳만 전이에 성공한다. 주문·결제·상품 상태가 어긋나지 않는다(통합 테스트로 확인).
+- 알려진 동작: 결제가 `IN_PROGRESS`로 남으면 사용자는 409를 받는다. 토스가 10분 뒤 EXPIRED로 바꾸면 배치가 취소하고, 사용자는 다시 구매하면 된다(돈은 빠지지 않음).
+- 프론트 영향: 승인 실패 응답이 400 `PAYMENT_CONFIRM_FAILED`이거나 409 `PAYMENT_IN_PROGRESS`다. 지금 프론트는 둘 다 pending 페이지로 보낸다(기존과 동일). 실패를 구분하는 처리는 프론트 후속 작업이다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-2. 웹훅 — payload를 믿지 않고 토스 조회로 처리
+
+**수정한 부분** (`WebhookController`)
+- 컨트롤러의 `@Transactional`과 비즈니스 로직을 제거했다. `PaymentResultHandler.handleWebhook(tossOrderId)`에 위임한다.
+- 처리 대상은 CONFIRMING 주문뿐이다. payload의 `status`는 쓰지 않고, 토스 조회 결과로만 판단한다(404는 보류).
+- 본문·data·orderId가 null이면 무시한다. 어떤 예외가 나도 로그만 남기고 **항상 200**을 반환한다.
+
+**이유**
+- 인증 없는 엔드포인트라 누구나 `"status":"DONE"`을 보내 결제 없이 PAID를 만들 수 있었다.
+- `data`가 null이면 NPE(500)가 났다. ABORTED 처리 중 예외(500)가 나면 토스가 재전송을 반복했다.
+
+**결과**
+- 위조 웹훅으로 상태를 바꿀 수 없다.
+- 웹훅 처리가 실패해도 5분 주기 배치가 복구한다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-17 (CONFIRMING 쪽). 복구 배치를 건별 트랜잭션으로 분리
+
+**수정한 부분** (`PaymentSyncScheduler.syncConfirmingOrders`)
+- 메서드의 `@Transactional`을 제거했다.
+- `OrderStatusUpdater.findConfirmingBefore(now - 2분)`로 대상 스냅샷만 조회한 뒤, 건마다 `resolveByLookup(target, true)`를 호출한다. 각 DB 변경은 독립 트랜잭션이다.
+- CONFIRMING이 된 지 **2분이 지난** 주문만 점검한다(`updatedAt` 기준). 사용자 요청이 토스 응답을 기다리는 중(최대 30초)인 주문에 끼어들지 않기 위해서다.
+- `autoConfirmOrders`(자동 확정)는 1-D 범위라 그대로 두었다.
+
+**이유**
+- 메서드 전체를 묶은 트랜잭션은 토스 호출 동안 커넥션을 붙잡았다. 또 한 건에서 JPA 예외가 나면 rollback-only가 되어 정상 처리된 건까지 롤백됐다.
+
+**결과**
+- 한 건이 실패해도 다른 건은 각자 커밋된다. 토스 호출 중에는 DB 트랜잭션을 잡지 않는다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-B 테스트 결과
+
+**추가·수정한 테스트**
+- `OrderStatusUpdaterTest` (10개): 금액 위변조 / 타인 주문 / 취소 주문 승인 거부 / CONFIRMING 중복 요청 409 / PAID면 토스 미호출 / READY 전환 시 updatedAt 전달 / 경쟁에서 졌을 때 409 / 완료 시 토스 paymentKey 저장·SOLD / 0건 갱신 시 무변경 / 실패 시 CANCELLED·SALE
+- `PaymentResultHandlerTest` (13개): 판단 규칙 표의 각 행
+  - DONE 금액 일치·불일치·주문번호 불일치 / ABORTED·EXPIRED·CANCELED / IN_PROGRESS / WAITING_FOR_DEPOSIT·PARTIAL_CANCELED 보류 / 404 사용자·배치 / 조회 실패 / 전이에서 졌을 때 / 웹훅 3종
+- `OrderConfirmPaymentTest` (6개): 실제 판단 로직을 연결한 승인 흐름
+  - **`ALREADY_PROCESSED_PAYMENT`여도 조회가 DONE이면 취소하지 않음**
+  - 200 + 가상계좌 입금대기 → 409, 결제 완료 아님
+  - 토스에 DB 금액 전송 / 거절 + ABORTED → 400 / 응답 없음 + 404 → 409(취소 안 함) / 이미 PAID면 토스 미호출
+- `ApiResponseTest` (4개): 실패 응답 `code` / 성공 응답에 code 없음 / 처리 중은 409
+- `OrderStatusTransitionIntegrationTest` (3개, **실제 MySQL**)
+  - **결제 완료와 결제 실패가 동시에 와도 한쪽만 이기고 주문·결제·상품 상태가 일관됨**
+  - 조건부 UPDATE가 updatedAt을 갱신함
+  - 이미 PAID인 주문에 늦은 실패 처리 → 무변경
+- `OrderServiceTest`: 금액 위변조 테스트를 `OrderStatusUpdaterTest`로 옮겼다(검증 위치가 바뀜).
+
+**실행 결과**
+- 첫 실행에서는 MySQL·Redis가 꺼져 있어 `@SpringBootTest` 5개가 `Connection refused`로 실패했다(Docker Desktop 미실행). 단위 테스트 46개는 통과했다.
+  - 이때 테스트 1개가 Mockito 불필요 스텁 경고로 실패했다. 테스트 코드 실수였고, `lenient()`로 고쳤다.
+- Docker 재기동 후 `./gradlew test`: **51개 전부 통과**(실제 MySQL·Redis).
+- 동시 전이 통합 테스트를 `--rerun-tasks`로 3번 더 반복해도 모두 통과했다(우연히 통과한 것이 아님을 확인).
+
+**남은 확인 (E2E, 로컬 결제창 필요)**
+- ① 정상 결제 후 조회 API가 `DONE`인지(404 규칙의 전제)
+- ② 실패 카드
+- ③ 이중 승인 curl → `ALREADY_PROCESSED_PAYMENT`
+- ④ 이중 취소 curl → `ALREADY_CANCELED_PAYMENT`와 멱등키 동작
+- ⑤ IN_PROGRESS → 10분 뒤 EXPIRED
