@@ -2,15 +2,12 @@ package com.secondHand.SecondHandMarket.domain.order.scheduler;
 
 import com.secondHand.SecondHandMarket.domain.order.dto.PaymentTarget;
 import com.secondHand.SecondHandMarket.domain.order.entity.OrderStatus;
-import com.secondHand.SecondHandMarket.domain.order.entity.Orders;
-import com.secondHand.SecondHandMarket.domain.order.repository.OrderRepository;
 import com.secondHand.SecondHandMarket.domain.order.service.OrderStatusUpdater;
 import com.secondHand.SecondHandMarket.domain.order.service.PaymentResultHandler;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.time.LocalDateTime;
@@ -21,7 +18,6 @@ import java.util.List;
 @Slf4j
 public class PaymentSyncScheduler {
 
-    private final OrderRepository orderRepository;          // 자동 확정 배치용 (1-D에서 정리 예정)
     private final OrderStatusUpdater orderStatusUpdater;
     private final PaymentResultHandler paymentResultHandler;
 
@@ -102,39 +98,43 @@ public class PaymentSyncScheduler {
         }
     }
 
-    // 7일 지난 PAID 주문 자동 확정
+    // 결제 완료 후 이 기간이 지나면 자동 구매 확정
+    private static final Duration AUTO_CONFIRM_AFTER = Duration.ofDays(7);
+
+    // 결제 완료 7일 지난 PAID 주문 자동 확정 (매일 새벽 3시)
+    //
+    // [1-D] 변경
+    //   1) 판매자 포인트 적립 추가 (1-8): 이전에는 상태만 CONFIRMED로 바꿔 판매자가 대금을 받지 못했음
+    //      → 수동 확정과 같은 OrderStatusUpdater.confirmPurchase()(조건부 UPDATE + 정산) 사용
+    //   2) 기준 시각을 주문 생성일 → 결제 완료일(paidAt, 없으면 생성일)로 변경
+    //   3) @Transactional 제거 + 건별 독립 트랜잭션 (1-17)
+    //      이전에는 메서드 전체가 한 트랜잭션 → 한 건에서 예외가 나면 다른 건까지 롤백됐음
+    //      지금은 한 건이 실패(예: 유니크 제약 위반)해도 그 건만 롤백되고 다음 건 진행
     @Scheduled(cron = "0 0 3 * * *") // 매일 새벽 3시 실행
-    // @Scheduled(fixedDelay = 10000) // 테스트용 10초
-    @Transactional
     public void autoConfirmOrders() {
 
-        LocalDateTime sevenDaysAgo = LocalDateTime.now().minusDays(7);
+        List<Long> orderIds = orderStatusUpdater.findAutoConfirmTargets(
+                LocalDateTime.now().minus(AUTO_CONFIRM_AFTER));
 
-        List<Orders> paidOrders = orderRepository
-                .findByStatusAndCreatedAtBefore(OrderStatus.PAID, sevenDaysAgo);
-
-        if (paidOrders.isEmpty()) {
+        if (orderIds.isEmpty()) {
             log.info("[자동확정 배치] 대상 주문 없음");
             return;
         }
 
-        log.warn("[자동확정 배치] 대상 주문 {}건 처리 시작", paidOrders.size());
+        log.warn("[자동확정 배치] 대상 주문 {}건 처리 시작", orderIds.size());
 
-        for (Orders order : paidOrders) {
-            // [1-C] 조건부 UPDATE: 지금도 PAID일 때만 CONFIRMED로
-            //   목록을 읽은 뒤 사용자가 환불을 시작했다면(CANCELLING) 0건 → 확정하지 않음
-            //   (엔티티 방식이면 오래된 PAID를 보고 덮어써서 "환불 + 확정"이 동시에 될 수 있었음)
-            // TODO(1-D): 판매자 포인트 적립(1-8)과 건별 트랜잭션 분리(1-17)
-            Long orderId = order.getId();
-            int updated = orderRepository.updateStatusIf(
-                    orderId, OrderStatus.PAID, OrderStatus.CONFIRMED, LocalDateTime.now());
-            if (updated == 1) {
-                log.info("[자동확정 배치] orderId: {} 자동 확정 완료", orderId);
-            } else {
-                log.info("[자동확정 배치] orderId: {} 상태가 바뀌어 건너뜀", orderId);
+        for (Long orderId : orderIds) {
+            try {
+                if (orderStatusUpdater.confirmPurchase(orderId)) {
+                    log.info("[자동확정 배치] orderId: {} 자동 확정 + 정산 완료", orderId);
+                } else {
+                    // 목록 조회 후 사용자가 환불을 시작했거나 직접 확정한 경우
+                    log.info("[자동확정 배치] orderId: {} 상태가 바뀌어 건너뜀", orderId);
+                }
+            } catch (Exception e) {
+                // 이 건만 롤백됨 (확정 + 정산 모두 취소) → 다음 배치에서 다시 시도
+                log.error("[자동확정 배치] orderId: {} 처리 실패: {}", orderId, e.toString());
             }
         }
     }
-
-
 }

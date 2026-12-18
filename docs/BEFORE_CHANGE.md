@@ -1,6 +1,6 @@
 # 수정 예정 사항 (BEFORE_CHANGE)
 
-> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 7회 반영)
+> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 8회 반영)
 > 범위: 백엔드 전체 (프론트엔드는 이후 별도 진행 — 맨 아래 "프론트 후속 작업" 참고)
 > 진행 방식: 그룹 1 → 2 → 3 → 4 순서로 수정하고, 그룹마다 테스트를 실행한 뒤 결과를 보고한다.
 > 결정 사항: PAID 주문 취소 시 **토스 결제취소 API를 호출해 실제로 환불**한다.
@@ -234,6 +234,50 @@
   - 락을 거는 구간에서는 토스를 호출하지 않는다(공통 원칙 1).
   - [개정3] **락 순서 통일(데드락 방지)**: 항상 `주문 또는 출금 신청 → User` 순서로 잠근다. User는 항상 마지막에 잠그고, 한 트랜잭션에서 User를 두 명 이상 잠그지 않는다.
   - 이중 적립은 DB에서도 한 번 더 막는다(1-18의 유니크 제약).
+
+#### [개정8] 1-D 확정 설계 (1-C 결과 + Desktop 검토 반영)
+
+**(a) 락 범위**
+- 주문 락(`OrderRepository.findByIdForUpdate`)은 **만들지 않는다**. 확정·취소가 조건부 UPDATE라 그 행에 커밋까지 InnoDB 락이 걸린다.
+- 남기는 락
+  - `UserRepository.findByIdForUpdate`: 포인트가 바뀌는 모든 곳 — 구매 확정·자동 확정의 판매자, 출금 신청, 출금 거절 환원
+  - `WithdrawalRepository.findByIdForUpdate`: 출금 승인, 거절
+- 락 순서: 주문 조건부 UPDATE(행 락) 또는 출금 신청 → User. User는 마지막에, 한 트랜잭션에서 한 명만 잠근다.
+- ⚠️ **함정 (Desktop)**: 같은 트랜잭션에서 User 엔티티를 이미 로딩한 뒤 `findByIdForUpdate`를 부르면, DB 락은 걸리지만 Hibernate는 1차 캐시에 있던 **예전 값을 그대로 돌려준다**. 그러면 lost update가 남는다.
+  - 대응: `PointService.earnSaleProceeds`는 **판매자 ID를 쿼리로 받아**(`OrderRepository.findSellerIdByOrderId`) **가장 먼저** `findByIdForUpdate`로 판매자를 잠그고 읽는다. 그 전에는 User 엔티티를 건드리지 않는다.
+  - 출금 신청·거절도 User를 처음 읽을 때부터 `findByIdForUpdate`로 읽는다.
+  - 테스트: 판매자 엔티티를 먼저 로딩한 상태에서 출금과 적립이 동시에 실행돼도 최종 point가 맞는지(실제 DB 동시성 테스트). 조건부 UPDATE의 `clearAutomatically`가 이 문제를 우연히 가리지 않는지도 함께 확인한다.
+
+**(b) 자동 확정 단위**
+- 주문마다 별도 빈의 REQUIRES_NEW 트랜잭션 하나에서 "조건부 `PAID → CONFIRMED` + 정산"을 함께 처리한다. 둘 중 하나만 커밋되면 안 된다.
+- 스케줄러 메서드의 `@Transactional`은 제거한다(1-17).
+- 기준 시각: `COALESCE(payment.paidAt, order.createdAt) < 7일 전`
+  - `paidAt`이 NULL인 PAID 주문이 영원히 자동 확정되지 않는 문제를 막는다.
+  - 코드 확인: PAID가 되는 모든 경로(사용자 승인, 웹훅, 배치 복구)는 `Payment.confirm()`을 거치므로 paidAt이 채워진다.
+  - 로컬 DB 확인: PAID 0건, CONFIRMED 7건 모두 paid_at이 있다.
+  - **운영 DB 확인 SQL** (사용자가 서버에서 실행):
+    `SELECT o.status, COUNT(*) AS total, SUM(p.paid_at IS NULL) AS paid_at_null FROM orders o JOIN payment p ON p.order_id = o.id WHERE o.status IN ('PAID','CONFIRMED') GROUP BY o.status;`
+- 자동 확정 중 유니크 제약 위반 등 예외가 나면 그 건만 롤백되고 다음 건을 진행한다(테스트로 확인).
+- 수동 확정에서 위반이 나면 지금은 500이다. 2-9의 `DataIntegrityViolationException` 핸들러가 생기면 409가 된다.
+
+**(c) 기존 데이터 보정 (개수 비교)**
+- 조회: 2026-08-22 이후 CONFIRMED 주문을 `(판매자, 상품 제목, 적립액)`별로 묶는다. 그리고 `type='EARN' AND description LIKE '판매 정산%' AND description NOT LIKE '%(보정)%'` 내역 수와 비교한다.
+- 비교 금액은 **기존 적립 공식**으로 계산한다.
+  - 기존 코드: `fee = (int)(price * 0.03); earn = price - fee` (수수료 기준)
+  - 실측: 0원~1억 원 전 구간에서 정수식 `price * 3 / 100`과 결과가 **같았다**(불일치 0건, 2026-12-19 전수 비교) → SQL에서는 `total_price - FLOOR(total_price * 3 / 100)`을 쓴다.
+- 상품 제목이 판매 뒤에 바뀌었다면 거짓 후보가 나올 수 있다. 사람이 결과를 보고 판단한다.
+- 보정 INSERT
+  - **order_id를 채워서** 넣는다(두 번 실행해도 유니크 제약이 막는다).
+  - `users.point` 증가와 `balance_after` 계산을 같은 트랜잭션에서 한다.
+  - description은 `판매 정산(보정) - 상품명`으로 구분한다.
+- 실행 전에 `mysqldump`로 `orders`, `point_history`, `users`를 백업한다. **운영 DB에서는 조회 결과를 먼저 확인받은 뒤에만 실행한다.**
+- 기존 EARN 내역에 order_id를 다시 채우지 않는다(1:1로 대응시킬 수 없음 → 불확실한 연결보다 NULL이 낫다).
+
+**(d) 수수료 정수 연산**
+- `fee = (int) ((long) price * 3 / 100)`: long으로 계산해 int 오버플로우를 막는다.
+- 상품 가격 상한 `@Max(100_000_000)`(1억 원)을 `ProductCreateRequest`/`ProductUpdateRequest`에 추가한다. 지금은 `@Min(0)`만 있다.
+  - 위 전수 비교 범위(0~1억)와 일치한다.
+  - 중고거래 서비스로서 충분한 상한이다.
 
 ### 1-10. 결제창을 닫으면 상품이 영원히 "예약중" 🔴 [개정]
 - **문제**: READY 주문에 만료 처리가 없다. 같은 구매자가 다시 시도해도 `PRODUCT_ALREADY_SOLD`로 막힌다.

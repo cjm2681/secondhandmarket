@@ -15,7 +15,6 @@ import com.secondHand.SecondHandMarket.domain.order.service.OrderStatusUpdater.C
 import com.secondHand.SecondHandMarket.domain.order.service.PaymentResultHandler;
 import com.secondHand.SecondHandMarket.domain.order.service.PaymentResultHandler.CancelOutcome;
 import com.secondHand.SecondHandMarket.domain.order.service.TossPaymentService;
-import com.secondHand.SecondHandMarket.domain.point.repository.PointHistoryRepository;
 import com.secondHand.SecondHandMarket.domain.product.repository.ProductRepository;
 import com.secondHand.SecondHandMarket.domain.user.Repository.UserRepository;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
@@ -57,8 +56,7 @@ class OrderCancelTest {
         orderService = new OrderService(
                 mock(OrderRepository.class), mock(PaymentRepository.class),
                 mock(ProductRepository.class), mock(UserRepository.class),
-                tossPaymentService, orderStatusUpdater, handler,
-                mock(PointHistoryRepository.class));
+                tossPaymentService, orderStatusUpdater, handler);
     }
 
     private TossPaymentInfo toss(String status) {

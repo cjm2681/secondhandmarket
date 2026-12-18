@@ -12,9 +12,6 @@ import com.secondHand.SecondHandMarket.domain.order.entity.Payment;
 import com.secondHand.SecondHandMarket.domain.order.entity.PaymentStatus;
 import com.secondHand.SecondHandMarket.domain.order.repository.OrderRepository;
 import com.secondHand.SecondHandMarket.domain.order.repository.PaymentRepository;
-import com.secondHand.SecondHandMarket.domain.point.entity.PointHistory;
-import com.secondHand.SecondHandMarket.domain.point.entity.PointType;
-import com.secondHand.SecondHandMarket.domain.point.repository.PointHistoryRepository;
 import com.secondHand.SecondHandMarket.domain.product.entity.Product;
 import com.secondHand.SecondHandMarket.domain.product.entity.ProductStatus;
 import com.secondHand.SecondHandMarket.domain.product.repository.ProductRepository;
@@ -28,7 +25,6 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -48,8 +44,6 @@ public class OrderService {
     private final OrderStatusUpdater orderStatusUpdater;
 
     private final PaymentResultHandler paymentResultHandler;
-
-    private final PointHistoryRepository pointHistoryRepository;
 
     // 내 구매 내역
     public List<OrderResponse> getMyOrders(Long buyerId) {
@@ -283,60 +277,25 @@ public class OrderService {
 
     // 구매 확정 → 판매자에게 포인트 적립
     //
-    // [1-C] PAID → CONFIRMED를 조건부 UPDATE로 처리 (1-D에서 당겨옴)
-    //   위험: 확정 요청이 PAID를 읽음 → 그 사이 취소 요청이 CANCELLING으로 바꾸고 토스 환불 진행
-    //         → 확정 요청이 오래된 PAID를 기준으로 CONFIRMED를 덮어쓰고 포인트 적립
-    //         → "환불도 되고 판매자 포인트도 적립"되는 사고
-    //   조건부 UPDATE는 "지금 PAID일 때만" 바꾸므로 둘 중 한쪽만 성공함
-    //   포인트 적립은 전이가 1건 성공했을 때만, 같은 트랜잭션 안에서 수행
-    //   (판매자 포인트 동시 적립/출금 lost update 방지용 판매자 락은 1-D에서 추가 예정)
-    @Transactional
+    // 흐름
+    //   ① 본인 주문인지 확인
+    //   ② OrderStatusUpdater.confirmPurchase(): 조건부 PAID → CONFIRMED + 판매자 정산을 한 트랜잭션으로
+    //        → 자동 확정 배치와 같은 메서드를 공유 (정산 로직은 PointService.earnSaleProceeds 하나)
+    //
+    // 조건부 UPDATE인 이유 (1-C): 확정과 환불이 동시에 와도 한쪽만 성공 → "환불 + 포인트 적립" 사고 방지
+    // 판매자 락 (1-D): 정산과 출금이 동시에 와도 판매자 point가 덮어써지지 않음 (PointService.lockUser)
+    //
+    // NOT_SUPPORTED: 검증·전이·응답 생성이 각각 짧은 트랜잭션으로 실행되도록 (다른 결제 흐름과 같은 구조)
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     public OrderResponse confirmOrder(Long orderId, Long userId) {
-        Orders order = orderRepository.findById(orderId)
-                .orElseThrow(() -> new CustomException(ErrorCode.ORDER_NOT_FOUND));
+        orderStatusUpdater.checkBuyer(orderId, userId);
 
-        // 본인 주문인지 확인
-        if (!order.getBuyer().getId().equals(userId)) {
-            throw new CustomException(ErrorCode.ORDER_FORBIDDEN);
-        }
-
-        int updated = orderRepository.updateStatusIf(
-                orderId, OrderStatus.PAID, OrderStatus.CONFIRMED, LocalDateTime.now());
-        if (updated == 0) {
+        if (!orderStatusUpdater.confirmPurchase(orderId)) {
             // PAID가 아님 (이미 확정, 환불 진행 중, 취소됨 등) → 포인트 적립하지 않음
             throw new CustomException(ErrorCode.ORDER_CANNOT_CONFIRM);
         }
 
-        // 조건부 UPDATE가 1차 캐시를 비웠으므로(clearAutomatically) 주문을 다시 조회
-        // (이전에 읽은 order는 영속성 컨텍스트에서 분리되어 LAZY 로딩 불가)
-        order = orderRepository.findById(orderId)
-                .orElseThrow(() -> new CustomException(ErrorCode.ORDER_NOT_FOUND));
-
-        // 판매자 포인트 적립 (수수료 3% 차감)
-        User seller = order.getProduct().getSeller();
-        int fee = (int) (order.getTotalPrice() * 0.03);
-        int earnAmount = order.getTotalPrice() - fee;
-
-        seller.addPoint(earnAmount);
-
-        // 포인트 내역 기록
-        PointHistory history = PointHistory.builder()
-                .user(seller)
-                .amount(earnAmount)
-                .type(PointType.EARN)
-                .description("판매 정산 - " + order.getProduct().getTitle())
-                .balanceAfter(seller.getPoint())
-                .build();
-        pointHistoryRepository.save(history);
-
-        log.info("[구매확정] orderId: {}, buyerId: {}, 판매자 포인트 적립: {}원 (수수료 {}원)",
-                orderId, userId, earnAmount, fee);
-
-        Payment payment = paymentRepository.findByOrderId(orderId)
-                .orElseThrow(() -> new CustomException(ErrorCode.PAYMENT_NOT_FOUND));
-
-        return OrderResponse.from(order, payment);
+        log.info("[구매확정] orderId: {}, buyerId: {}", orderId, userId);
+        return orderStatusUpdater.buildResponse(orderId);
     }
-
-
 }

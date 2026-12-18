@@ -93,7 +93,25 @@ public interface OrderRepository extends JpaRepository<Orders, Long> {
     Optional<Orders> findByTossOrderId(String tossOrderId);
 
 
-    // PAID 상태이면서 특정 시간 이전에 생성된 주문 조회
-    List<Orders> findByStatusAndCreatedAtBefore(OrderStatus status, LocalDateTime dateTime);
+    // 자동 구매 확정 대상 주문 ID (1-8)
+    //   기준: 결제 완료 시각(payment.paidAt)이 cutoff 이전인 PAID 주문
+    //   이전에는 주문 생성 시각(createdAt) 기준이었음 → 결제창에서 오래 머문 주문은 결제 직후 확정될 수 있었음
+    //   COALESCE(paidAt, createdAt): paidAt이 비어 있는 예전 데이터가 있어도 영원히 확정 안 되는 일이 없도록
+    //   엔티티가 아니라 ID만 반환 → 배치가 건마다 독립 트랜잭션에서 다시 처리 (1-17)
+    @Query("""
+        SELECT o.id FROM Orders o, Payment p
+        WHERE p.order = o
+          AND o.status = com.secondHand.SecondHandMarket.domain.order.entity.OrderStatus.PAID
+          AND COALESCE(p.paidAt, o.createdAt) < :cutoff
+        ORDER BY o.id
+        """)
+    List<Long> findIdsForAutoConfirm(@Param("cutoff") LocalDateTime cutoff);
+
+    // 주문의 판매자 ID만 조회 (판매자 User 엔티티를 로딩하지 않기 위해)
+    // 정산 시 판매자는 PointService.lockUser()로 "잠그면서 최신값으로" 읽어야 함
+    //   → 그 전에 order.getProduct().getSeller()로 판매자를 먼저 로딩하면,
+    //     같은 트랜잭션의 1차 캐시에 예전 point 값이 남아 lost update 위험 (docs/BEFORE_CHANGE.md 개정8 (a))
+    @Query("SELECT o.product.seller.id FROM Orders o WHERE o.id = :orderId")
+    Optional<Long> findSellerIdByOrderId(@Param("orderId") Long orderId);
 
 }

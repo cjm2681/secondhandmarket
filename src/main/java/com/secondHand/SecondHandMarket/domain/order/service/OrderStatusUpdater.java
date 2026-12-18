@@ -7,6 +7,7 @@ import com.secondHand.SecondHandMarket.domain.order.entity.Orders;
 import com.secondHand.SecondHandMarket.domain.order.entity.Payment;
 import com.secondHand.SecondHandMarket.domain.order.repository.OrderRepository;
 import com.secondHand.SecondHandMarket.domain.order.repository.PaymentRepository;
+import com.secondHand.SecondHandMarket.domain.point.service.PointService;
 import com.secondHand.SecondHandMarket.domain.product.entity.Product;
 import com.secondHand.SecondHandMarket.domain.product.entity.ProductStatus;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
@@ -46,6 +47,7 @@ public class OrderStatusUpdater {
 
     private final OrderRepository orderRepository;
     private final PaymentRepository paymentRepository;
+    private final PointService pointService;
 
     // startConfirming 결과
     //   alreadyPaid = true : 이미 PAID (웹훅/배치가 먼저 처리) → 토스를 다시 호출하지 않고 성공 응답
@@ -308,6 +310,47 @@ public class OrderStatusUpdater {
             log.warn("[환불 실패] 주문을 PAID로 복구 - orderId: {}", orderId);
         }
         return updated == 1;
+    }
+
+    // ───────────────────────── [1-D] 구매 확정 ─────────────────────────
+
+    // 구매 확정 = 조건부 PAID → CONFIRMED + 판매자 포인트 정산을 "한 트랜잭션"으로 처리
+    //
+    // 수동 확정(OrderService.confirmOrder)과 자동 확정 배치가 모두 이 메서드를 사용
+    //   이전에는 자동 확정 배치가 상태만 바꾸고 정산을 하지 않아 판매자가 대금을 받지 못했음 (1-8)
+    //
+    // 한 트랜잭션으로 묶는 이유: 상태 전이와 정산 중 하나만 커밋되면 안 됨
+    //   (확정됐는데 포인트 없음 / 포인트는 쌓였는데 주문은 PAID → 환불 가능)
+    //   → 정산 중 예외(유니크 제약 위반 등)가 나면 상태 전이까지 함께 롤백됨
+    //
+    // REQUIRES_NEW: 자동 확정 배치에서 주문마다 독립 트랜잭션 → 한 건 실패가 다른 건에 영향 없음 (1-17)
+    //
+    // 반환: true = 이번 호출이 확정 + 정산함 / false = PAID가 아니라 확정하지 않음
+    //       (이미 확정됨, 환불 진행 중(CANCELLING), 취소됨 → 포인트 적립 없음)
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean confirmPurchase(Long orderId) {
+        int updated = orderRepository.updateStatusIf(
+                orderId, OrderStatus.PAID, OrderStatus.CONFIRMED, LocalDateTime.now());
+        if (updated == 0) {
+            return false;
+        }
+        // 조건부 UPDATE가 이 주문 행에 커밋까지 락을 잡고 있음 → 그다음 판매자 락 (락 순서: 주문 → 회원)
+        pointService.earnSaleProceeds(orderId);
+        return true;
+    }
+
+    // 자동 확정 대상 주문 ID (결제 완료 시각 기준 cutoff 이전의 PAID)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true)
+    public List<Long> findAutoConfirmTargets(LocalDateTime cutoff) {
+        return orderRepository.findIdsForAutoConfirm(cutoff);
+    }
+
+    // 본인 주문인지 확인 (수동 구매 확정 전 검증용)
+    @Transactional(propagation = Propagation.REQUIRES_NEW, readOnly = true)
+    public void checkBuyer(Long orderId, Long userId) {
+        if (!findOrder(orderId).getBuyer().getId().equals(userId)) {
+            throw new CustomException(ErrorCode.ORDER_FORBIDDEN);
+        }
     }
 
     // 현재 주문 상태 조회 (전이에 실패했을 때 "다른 경로가 무엇으로 바꿨는지" 확인용)

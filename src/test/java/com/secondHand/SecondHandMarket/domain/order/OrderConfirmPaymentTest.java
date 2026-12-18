@@ -12,7 +12,6 @@ import com.secondHand.SecondHandMarket.domain.order.service.OrderService;
 import com.secondHand.SecondHandMarket.domain.order.service.OrderStatusUpdater;
 import com.secondHand.SecondHandMarket.domain.order.service.PaymentResultHandler;
 import com.secondHand.SecondHandMarket.domain.order.service.TossPaymentService;
-import com.secondHand.SecondHandMarket.domain.point.repository.PointHistoryRepository;
 import com.secondHand.SecondHandMarket.domain.product.repository.ProductRepository;
 import com.secondHand.SecondHandMarket.domain.user.Repository.UserRepository;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
@@ -57,8 +56,7 @@ class OrderConfirmPaymentTest {
         orderService = new OrderService(
                 mock(OrderRepository.class), mock(PaymentRepository.class),
                 mock(ProductRepository.class), mock(UserRepository.class),
-                tossPaymentService, orderStatusUpdater, handler,
-                mock(PointHistoryRepository.class));
+                tossPaymentService, orderStatusUpdater, handler);
 
         // 기본 시나리오: READY → CONFIRMING 전환 성공
         // lenient: "이미 PAID" 테스트처럼 이 스텁을 덮어쓰는 테스트에서 불필요 스텁 경고가 나지 않게 함

@@ -489,3 +489,111 @@
 - 반대로 첫 응답이 실패였다면 같은 키로는 계속 실패가 돌아온다. 그래서 "취소 시도마다 새 키" 설계가 맞다.
 
 **아직 남은 E2E**: 실패 카드로 승인 거절(거절 직후 조회가 ABORTED인지), IN_PROGRESS → 10분 뒤 EXPIRED. 둘 다 결제창 조작이 필요해서 나중에 따로 진행한다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+# [그룹 1-D] 2026-12-19 — 포인트 정산·락·보정 (1-8, 1-9, 1-17 자동 확정 쪽, 1-18)
+
+설계 근거: BEFORE_CHANGE.md "[개정8] 1-D 확정 설계" (Desktop 크로스체크 반영)
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-9. 포인트 동시성 — 회원 "잠금 읽기" + 출금 신청 락
+
+**수정한 부분**
+- `PointService.lockUser(userId)` 추가: `findById` 다음에 **`entityManager.refresh(user, PESSIMISTIC_WRITE)`**(= `SELECT ... FOR UPDATE`로 다시 읽음)
+  - 사용처: 판매 정산(판매자), 출금 신청, 출금 거절 환원
+- `WithdrawalRepository.findByIdForUpdate`(`@Lock PESSIMISTIC_WRITE`)를 추가해 출금 승인·거절에 적용했다.
+- `WithdrawalRepository.findUserIdById`, `OrderRepository.findSellerIdByOrderId`: User 엔티티를 미리 로딩하지 않도록 **ID만** 조회한다.
+- 락 순서: 주문(조건부 UPDATE 행 락) 또는 출금 신청 → 회원. 회원은 마지막에, 한 명만 잠근다.
+- 주문 락(`OrderRepository.findByIdForUpdate`)은 만들지 않았다. 확정·취소가 조건부 UPDATE라 필요 없어졌다(계획 변경).
+
+**이유**
+- 출금 신청을 동시에 2번 하거나, 판매 정산과 출금이 동시에 일어나면 point가 덮어써졌다(lost update). 잔액보다 많이 출금할 수 있었다.
+- 출금 거절이 동시에 2번 들어오면 포인트가 2번 환원됐다.
+- **`@Lock` 쿼리 대신 `refresh(PESSIMISTIC_WRITE)`를 쓴 이유**
+  - Desktop 지적: 같은 트랜잭션에서 회원을 이미 로딩한 뒤 `@Lock` 쿼리를 부르면, DB 락은 걸리지만 Hibernate가 1차 캐시의 **예전 객체**를 돌려준다.
+  - 추가로 확인한 점: 일반 `refresh()`로 다시 읽어도, InnoDB(REPEATABLE READ)는 트랜잭션의 첫 일반 SELECT 시점 스냅샷을 보여주므로 예전 값일 수 있다.
+  - 잠금 읽기(`FOR UPDATE`)는 항상 최신 커밋 값을 읽으므로, 미리 로딩했든 안 했든 안전하다.
+
+**결과**
+- 실제 MySQL 테스트(`PointConcurrencyIntegrationTest`)
+  - **판매자를 먼저 로딩한 트랜잭션에서, 그사이 다른 트랜잭션이 출금(10,000원)을 커밋한 뒤 정산** → 최종 48,500원(정답)
+  - **변이 테스트**: `lockUser`를 `@Lock` 방식(`em.find(..., PESSIMISTIC_WRITE)`)으로 잠깐 바꿔 돌리면 **58,500원**이 나와 실패했다. 출금이 사라지는 lost update가 실제로 재현됐다. 원복 후 통과.
+  - 잔액 5,000원에서 1,000원 출금을 10번 동시에 신청 → **정확히 5번만 성공**, 잔액 0원
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-8 / 1-17. 판매 정산 추출 + 자동 확정에도 적립 + 건별 트랜잭션
+
+**수정한 부분**
+- `PointService.earnSaleProceeds(orderId)`: 판매자 ID 조회 → **가장 먼저 판매자 잠금** → 주문 조회 → 적립 → `PointHistory`(order 포함) 저장
+  - propagation은 REQUIRED라 호출자의 트랜잭션에 합류한다.
+- `OrderStatusUpdater.confirmPurchase(orderId)`(REQUIRES_NEW): 조건부 `PAID → CONFIRMED`가 1건 성공했을 때만 같은 트랜잭션에서 정산한다.
+  - **수동 확정과 자동 확정이 이 메서드 하나를 공유한다.**
+- `OrderService.confirmOrder()`: NOT_SUPPORTED로 바꿨다. 흐름은 `checkBuyer` → `confirmPurchase`(false면 400 `ORDER_CANNOT_CONFIRM`) → 응답 생성이다. `PointHistoryRepository` 의존성을 제거했다.
+- `PaymentSyncScheduler.autoConfirmOrders()`
+  - `@Transactional`을 제거했다.
+  - `findAutoConfirmTargets(now - 7일)`로 ID만 조회한 뒤, 건마다 `confirmPurchase`를 호출한다. 예외가 나면 로그만 남기고 다음 건으로 넘어간다.
+- `OrderRepository.findIdsForAutoConfirm(cutoff)`: 기준 **`COALESCE(payment.paidAt, order.createdAt) < cutoff`**
+  - 쓰이지 않게 된 `findByStatusAndCreatedAtBefore`를 제거했다.
+- 수수료: `(int)(price * 0.03)`을 **`(int)((long) price * 3 / 100)`**으로 바꿨다(정수 연산, long으로 오버플로우 방지).
+- 상품 가격 상한 `@Max(100_000_000)`을 `ProductCreateRequest`/`ProductUpdateRequest`에 추가했다.
+
+**이유**
+- 자동 확정 배치가 상태만 CONFIRMED로 바꾸고 **판매자 포인트를 적립하지 않았다**(판매 대금 미지급).
+  - 로컬 DB에서도 실제로 확인했다: 2026-08-21 개발 중 자동 확정된 주문 5건에 EARN 내역이 없다.
+- 기준이 주문 생성일이라 결제 시점과 맞지 않았다. paidAt이 NULL인 데이터가 있으면 영원히 확정되지 않을 수 있었다(Desktop 지적 — 코드상 PAID가 되는 모든 경로는 `Payment.confirm()`을 거쳐 paidAt이 채워지지만, 예전 데이터를 대비).
+- 배치 전체가 한 트랜잭션이라 한 건이 실패하면 전부 롤백됐다.
+- 수수료 계산 검증: 0원~1억 원 **전 구간에서 기존 식과 결과가 같음**을 전수 비교로 확인했다(불일치 0건). 기존 정산액과 호환된다.
+
+**결과**
+- 수동·자동 확정 모두 "확정 + 정산"이 한 트랜잭션이다. 정산이 실패하면 확정도 롤백되어 다음 배치에서 다시 시도한다.
+- 실제 MySQL 테스트
+  - 자동 확정이 결제일 기준이고, paidAt이 NULL이면 생성일로 판단한다.
+  - 자동 확정 1회 → CONFIRMED, 48,500원 적립, order_id 기록. 두 번째 호출은 무시된다.
+  - **이미 정산 기록이 있는 주문은 유니크 제약 위반으로 실패하고, 상태 전이까지 롤백된다**(주문은 PAID 유지, 포인트 변화 없음).
+- 단위 테스트: 자동 확정 배치는 한 건이 예외로 실패해도 나머지 건을 계속 처리한다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-18. order_id 기록 + 이중 적립 DB 방어 + 보정 SQL
+
+**수정한 부분**
+- `PointHistory.order`(`order_id`, nullable FK)를 추가하고, `@Table(uniqueConstraints = uk_point_history_order_type (order_id, type))`를 붙였다.
+  - 로컬 MySQL에서 `ddl-auto: update`로 컬럼과 유니크 인덱스가 자동 생성되는 것을 확인했다(`SHOW INDEX`).
+- 신규 `docs/sql/1-18_point_backfill.sql`
+  - STEP 1: paidAt NULL 확인
+  - STEP 2: 유니크 제약 확인·추가
+  - STEP 3: **보정 후보 조회**(개수 비교)
+  - STEP 4: 건별 보정 트랜잭션 템플릿(주석 처리 — 검토 후에만 실행)
+  - 실행 전 mysqldump 백업 안내를 포함했다.
+- 보정 기준을 계획에서 바꿨다: 주문 **생성일**이 아니라 **확정 시각(updated_at)** 기준.
+  - "8월 초 결제 → 8월 23일 이후 자동 확정"된 누락 건을 생성일 기준으로는 놓친다.
+
+**결과 (로컬 DB로 STEP 3 검증)**
+- `@since = 2026-08-22` → **0건**: 이후 확정된 주문 26·27이 기존 EARN 내역(120원·312원)과 정확히 짝지어졌다. 거짓 후보가 없다.
+- `@since`를 과거로 넓히면 → 2026-08-21 개발 중 자동 확정된 5건이 후보로 나온다. 누락을 찾는 로직이 동작함을 확인했다(로컬 개발 데이터라 보정하지 않음).
+- **운영 DB 실행은 사용자가 STEP 3 결과를 공유한 뒤 함께 판단한다.**
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-D 테스트 결과
+- `./gradlew test`: **90개 전부 통과**(실제 MySQL·Redis)
+- 추가: `PointConcurrencyIntegrationTest` 5개(실제 DB), `AutoConfirmSchedulerTest` 1개, `PointServiceTest`를 락 기반으로 다시 작성(5개: 거절 락 순서·중복 거절 차단·DTO·정산 락 순서·수수료 정수식 호환)
+- 변이 테스트로 "선로딩 함정" 테스트가 실제로 버그를 잡는지 확인했다(위 1-9).
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## [1-D E2E] 2026-12-19 — 구매 확정 정산 / 출금 신청·거절
+
+(백엔드 재시작 후 사용자가 화면에서 실행, 결과는 로컬 DB에서 확인)
+
+| 동작 | 로그 | DB 확인 |
+|---|---|---|
+| 구매 확정 (주문 142, 5,132원) | `[판매 정산] 적립 4979원 (수수료 153원), 잔액 5411원` | 주문 `CONFIRMED` / point_history **order_id=142**, EARN 4,979, balance_after 5,411 |
+| 출금 신청 1,000원 | `[출금신청] 잔액 4411원` | WITHDRAW -1,000, balance_after 4,411 |
+| 관리자 출금 거절 (withdrawal 17) | `[출금거절] 포인트 환원 1000원` | withdrawal `REJECTED` / **REFUND** +1,000, balance_after 5,411 / users.point 5,411 |
+
+- 수수료: 5,132 × 3 / 100 = 153.96 → 153원(정수 내림). 기존 식 `(int)(5132 * 0.03)`과 같다.
+- 판매 정산에 order_id가 기록되고, 거절 환원이 EARN이 아니라 REFUND로 기록되며, balance_after 흐름(5,411 → 4,411 → 5,411)이 users.point와 일치한다.
