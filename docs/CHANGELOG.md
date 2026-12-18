@@ -462,3 +462,30 @@
 - 같은 paymentKey로 curl 이중 취소 → `ALREADY_CANCELED_PAYMENT`
 - 결제창 취소 → 결제 CANCELLED(REFUNDED 아님)
 - 실패 카드 / IN_PROGRESS → EXPIRED
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## [1-C E2E] 2026-12-19 — 실제 환불 / 결제 전 취소 / 이중 취소·멱등키 확인
+
+**① PAID 주문 환불** (사용자가 백엔드 재시작 후 주문 내역에서 주문 70 취소)
+- 서버 로그: `[토스 취소] 응답 200 - status: CANCELED` → `[환불 완료] orderId: 70`
+- 토스 조회 → status **`CANCELED`**, totalAmount 1112, **balanceAmount 0**(전액 환불)
+- DB: 주문 `CANCELLED` / 결제 `REFUNDED`(paymentKey 유지) / 상품 `SALE`, `cancel_idempotency_key`에 UUID(36자) 저장
+
+**② 결제 전(READY) 취소** (새 상품 결제창에서 "취소" → 프론트 실패 페이지가 취소 API 호출, 주문 112)
+- 서버 로그: `[주문 취소] 결제 전 주문 취소 - orderId: 112`
+- DB: 주문 `CANCELLED` / 결제 **`CANCELLED`**(이전 버그: REFUNDED로 기록) / 상품 `SALE`
+
+**③ 이중 취소와 멱등키** (주문 70의 실제 paymentKey로 curl)
+
+| 요청 | 응답 |
+|---|---|
+| 새 멱등키로 다시 취소 | **400 `ALREADY_CANCELED_PAYMENT`** |
+| 멱등키 없이 다시 취소 | **400 `ALREADY_CANCELED_PAYMENT`** |
+| **서버가 썼던 같은 멱등키**로 다시 취소 | **200, status `CANCELED`** — 실제로 다시 취소하지 않고 **첫 응답을 그대로 돌려줌** |
+
+- `ALREADY_CANCELED_PAYMENT`가 실측으로 확인됐다. 코드는 이 응답을 REJECTED로 분류한 뒤 조회(CANCELED)로 완료 처리한다(`OrderCancelTest`).
+- 멱등키는 "같은 키 = 첫 응답 재생"이라는 공식 문서 내용이 실측으로 확인됐다. 같은 시도 안에서 같은 키로 중복 요청해도 이중 취소가 되지 않는다.
+- 반대로 첫 응답이 실패였다면 같은 키로는 계속 실패가 돌아온다. 그래서 "취소 시도마다 새 키" 설계가 맞다.
+
+**아직 남은 E2E**: 실패 카드로 승인 거절(거절 직후 조회가 ABORTED인지), IN_PROGRESS → 10분 뒤 EXPIRED. 둘 다 결제창 조작이 필요해서 나중에 따로 진행한다.

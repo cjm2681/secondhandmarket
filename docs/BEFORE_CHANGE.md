@@ -486,6 +486,7 @@
 - 새 에러코드 메시지(`ORDER_INVALID_STATUS`, `PRODUCT_HAS_ACTIVE_ORDER`, 인증 시도 초과, 재발송 쿨다운, 로그인 잠금)를 처리한다.
 - 2-11을 수정한 뒤 댓글 삭제 버튼 표시가 맞는지 확인한다.
 - [개정3] `PaymentSuccessPage.jsx`의 catch는 지금 어떤 에러든 `/payment/pending`(처리 중)으로 보낸다(36~38번 줄 확인함). 2-13의 `code`/상태코드로 구분해서, 확실한 실패는 실패 페이지로, `PAYMENT_IN_PROGRESS`만 pending 페이지로 보낸다.
+- [2026-12-19] 주문 내역 화면에 **주문번호가 표시되지 않는다**. 백엔드 응답(`OrderResponse`)에는 이미 `orderId`와 `tossOrderId`가 있고, 프론트(`MyOrdersPage.jsx`)는 `order.orderId`를 key와 버튼 동작에만 쓴다 → 카드에 주문번호(`tossOrderId` 권장, 고객 문의 시 토스 결제 내역과 맞춰 볼 수 있음)를 표시한다.
 - [개정3] 주문 취소가 CANCELLING을 거치므로, 취소 버튼을 누른 뒤 "환불 처리 중" 안내를 보여주고 버튼을 비활성화한다(`MyOrdersPage.jsx`).
 - `ProductDetailPage.jsx`에 남아 있는 레거시 `createOrder` import와 `api/order.js`의 `createOrder`를 제거한다.
 
