@@ -98,6 +98,37 @@ public class PaymentSyncScheduler {
         }
     }
 
+    // READY(결제창 진입 후 미결제)로 이만큼 지나면 만료 (1-10)
+    //   토스 결제창은 인증 전 체류 시간 제한이 없고, 인증 후 10분 안에 승인해야 함
+    //   30분이 지나 만료된 뒤 결제를 완료하려 하면 startConfirming이 CANCELLED를 보고 400 → 토스 승인 호출 안 함
+    //   → 결제창 인증만 된 결제는 토스가 10분 뒤 EXPIRED 처리 → 돈은 빠지지 않음
+    private static final Duration READY_EXPIRE_AFTER = Duration.ofMinutes(30);
+
+    // 만료된 READY 주문 정리 배치 (5분마다) — 1-10
+    //   결제창을 닫고 떠나면 취소 API가 호출되지 않아 상품이 영원히 RESERVED(예약중)로 남았음
+    //   → 30분 지난 READY를 CANCELLED로, 상품을 SALE로 복구 (주문 UPDATE가 1건일 때만 상품 복구)
+    //   건별 독립 트랜잭션, 실패해도 다음 건 계속
+    @Scheduled(fixedDelay = 300000)
+    public void expireReadyOrders() {
+
+        List<PaymentTarget> targets = orderStatusUpdater.findStatusBefore(
+                OrderStatus.READY, LocalDateTime.now().minus(READY_EXPIRE_AFTER));
+
+        if (targets.isEmpty()) return;
+
+        log.info("[배치] 만료 대상 READY 주문 {}건", targets.size());
+
+        for (PaymentTarget target : targets) {
+            try {
+                if (orderStatusUpdater.expireReady(target.orderId())) {
+                    log.info("[배치] 주문 {} 결제 대기 만료 → 취소, 상품 판매중 복구", target.tossOrderId());
+                }
+            } catch (Exception e) {
+                log.error("[배치] 주문 {} 만료 처리 실패: {}", target.tossOrderId(), e.toString());
+            }
+        }
+    }
+
     // 결제 완료 후 이 기간이 지나면 자동 구매 확정
     private static final Duration AUTO_CONFIRM_AFTER = Duration.ofDays(7);
 

@@ -67,6 +67,12 @@ public enum ErrorCode {
     // CANNOT_SET_SOLD_DIRECTLY: SOLD 상태는 주문 흐름을 통해서만 변경 가능
     //   판매자가 직접 SOLD로 바꾸면 결제 없이 상품이 품절 처리되는 문제 방지
     CANNOT_SET_SOLD_DIRECTLY(HttpStatus.BAD_REQUEST, "판매완료는 직접 변경할 수 없습니다"),
+    // [1-E] PRODUCT_RESERVED: 다른 구매자의 결제(READY 주문)가 진행 중이라 구매할 수 없음
+    //   이전에는 PRODUCT_ALREADY_SOLD("이미 판매된 상품입니다")를 반환해 사실과 다른 안내였음
+    PRODUCT_RESERVED(HttpStatus.CONFLICT, "다른 구매자가 결제를 진행하고 있습니다"),
+    // [1-E] PRODUCT_HAS_ACTIVE_ORDER: 진행 중인 주문(READY/CONFIRMING/PAID/CANCELLING)이 있어 판매자가 변경/삭제할 수 없음
+    //   예) 판매 완료된 상품을 판매중으로 되돌려 다시 판매(이중 판매), 결제 중 수정으로 결제 반영 실패 등을 방지
+    PRODUCT_HAS_ACTIVE_ORDER(HttpStatus.CONFLICT, "진행 중인 주문이 있어 변경하거나 삭제할 수 없습니다"),
 
     // 자유게시판, 댓글
     BOARD_NOT_FOUND(HttpStatus.NOT_FOUND, "존재하지 않는 게시글입니다"),

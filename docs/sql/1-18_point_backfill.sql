@@ -14,6 +14,8 @@
 --   3) [STEP 3] 보정 후보 조회 → 결과를 사람이 검토 (Claude Code / Desktop과 같이 확인)
 --   4) [STEP 4] 검토가 끝난 주문 ID만 하나씩 보정 (트랜잭션)
 --   STEP 3까지는 조회/제약 추가뿐이고, 포인트를 바꾸는 것은 STEP 4뿐이다.
+--   ※ STEP 4는 created_at/updated_at에 MySQL NOW()를 쓴다. 실행 전 SELECT NOW();로 서버 MySQL 시간이
+--     한국시간인지 확인할 것 (로컬 Docker MySQL은 UTC였음 — 앱은 Asia/Seoul로 기록).
 -- =====================================================================
 
 

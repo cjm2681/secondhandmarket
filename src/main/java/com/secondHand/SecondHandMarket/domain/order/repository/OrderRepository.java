@@ -9,6 +9,7 @@ import org.springframework.data.repository.query.Param;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
@@ -83,14 +84,17 @@ public interface OrderRepository extends JpaRepository<Orders, Long> {
                         @Param("key") String idempotencyKey,
                         @Param("now") LocalDateTime now);
 
-    boolean existsByBuyerIdAndProductIdAndStatus(
-            Long buyerId, Long productId, OrderStatus status);
-
     // 기존 deleteBy 대신 findBy로 변경
     Optional<Orders> findByBuyerIdAndProductIdAndStatus(
             Long buyerId, Long productId, OrderStatus status);
 
     Optional<Orders> findByTossOrderId(String tossOrderId);
+
+    // [1-E] 상품에 진행 중인 주문(OrderStatus.ACTIVE)이 있는지 — 판매자 상태 변경/수정/삭제 제한용
+    boolean existsByProductIdAndStatusIn(Long productId, Collection<OrderStatus> statuses);
+
+    // [1-E] 상품의 진행 중인 주문 목록 — 관리자 삭제 시 주문 상태별 처리용
+    List<Orders> findByProductIdAndStatusIn(Long productId, Collection<OrderStatus> statuses);
 
 
     // 자동 구매 확정 대상 주문 ID (1-8)

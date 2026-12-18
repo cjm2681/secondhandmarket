@@ -217,7 +217,7 @@ public class OrderStatusUpdater {
         OrderStatus status = order.getStatus();
 
         if (status == OrderStatus.READY) {
-            if (cancelReady(orderId)) {
+            if (cancelReady(orderId, "구매자 취소")) {
                 return new CancelStart(CancelKind.READY_CANCELLED, target, null, null);
             }
             // 확인 직후 다른 경로가 상태를 바꿈 (예: 그 사이 결제 승인 시작) → 바뀐 상태로 다시 판단
@@ -253,10 +253,14 @@ public class OrderStatusUpdater {
         };
     }
 
-    // 결제 전(READY) 주문 취소 — startCancelling과 같은 트랜잭션 안에서 실행
+    // 결제 전(READY) 주문 취소 — 호출한 쪽과 같은 트랜잭션 안에서 실행
+    //   사용처: 구매자 취소(startCancelling), READY 만료 배치(expireReady), 관리자 상품 삭제
     //   결제 CANCELLED: 돈이 빠지지 않았으므로 REFUNDED(환불)가 아님
-    //   상품: 이 주문이 RESERVED로 잡아둔 상품을 다시 판매중으로
-    private boolean cancelReady(Long orderId) {
+    //   상품: 조건부 UPDATE가 "1건"일 때만 RESERVED → SALE
+    //     0건이면(그사이 결제 시작, 본인 재시도로 이미 취소 등) 상품을 건드리지 않음
+    //     → 예) 본인 재시도로 새 주문이 같은 상품을 RESERVED로 잡고 있는데,
+    //           늦게 돈 만료 배치가 상품을 SALE로 풀어버리는 사고 방지 (Desktop 검토 (나))
+    private boolean cancelReady(Long orderId, String reason) {
         int updated = orderRepository.updateStatusIf(
                 orderId, OrderStatus.READY, OrderStatus.CANCELLED, LocalDateTime.now());
         if (updated == 0) {
@@ -269,8 +273,65 @@ public class OrderStatusUpdater {
         if (product.getStatus() == ProductStatus.RESERVED) {
             product.updateStatus(ProductStatus.SALE);
         }
-        log.info("[주문 취소] 결제 전 주문 취소 - orderId: {}", orderId);
+        log.info("[주문 취소] 결제 전 주문 취소({}) - orderId: {}", reason, orderId);
         return true;
+    }
+
+    // ───────────────────────── [1-E] READY 만료 / 관리자 상품 삭제 ─────────────────────────
+
+    // READY 주문 만료 (배치용, 주문마다 독립 트랜잭션)
+    //   결제창을 닫고 떠나면 실패 페이지를 거치지 않아 취소 API가 호출되지 않음
+    //   → 상품이 영원히 RESERVED로 남아 아무도 살 수 없었음 → 30분 지난 READY를 정리
+    // 조건부 READY → CANCELLED라서, 그사이 사용자가 결제를 시작했다면(CONFIRMING) 0건 → 결제 쪽이 이김
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public boolean expireReady(Long orderId) {
+        return cancelReady(orderId, "결제 대기 30분 만료");
+    }
+
+    // 관리자 상품 삭제 전, 그 상품의 진행 중인 주문을 상태별로 정리 (Desktop 검토 ③)
+    //
+    //   READY                  → 조건부 CANCELLED (삭제된 사기 게시글에 결제가 진행되는 것 방지)
+    //   CONFIRMING / CANCELLING → 삭제 거부 409 PAYMENT_IN_PROGRESS (몇 분 안에 끝나는 일시 상태)
+    //   PAID                   → 삭제 허용 + 경고 로그 (환불은 구매자가 직접 취소 — 관리자 대리 환불 기능은 없음)
+    //
+    // propagation 기본값(REQUIRED): 호출한 쪽(상품 삭제)의 트랜잭션에 합류
+    //   → 주문 정리와 상품 삭제가 함께 커밋/롤백 (중간에 거부되면 READY 취소도 되돌려짐)
+    // 주의: 내부 조건부 UPDATE가 1차 캐시를 비우므로, 호출한 쪽은 이 메서드 "다음에" 상품을 조회해야 함
+    @Transactional
+    public void prepareProductDeletionByAdmin(Long productId) {
+        List<Orders> activeOrders = orderRepository.findByProductIdAndStatusIn(productId, OrderStatus.ACTIVE);
+
+        // 1) 결제/환불 처리 중인 주문이 있으면 먼저 거부 (아무것도 바꾸기 전에)
+        for (Orders order : activeOrders) {
+            if (order.getStatus() == OrderStatus.CONFIRMING || order.getStatus() == OrderStatus.CANCELLING) {
+                throw new CustomException(ErrorCode.PAYMENT_IN_PROGRESS);
+            }
+        }
+
+        List<Long> readyIds = activeOrders.stream()
+                .filter(order -> order.getStatus() == OrderStatus.READY)
+                .map(Orders::getId)
+                .toList();
+        List<Long> paidIds = activeOrders.stream()
+                .filter(order -> order.getStatus() == OrderStatus.PAID)
+                .map(Orders::getId)
+                .toList();
+
+        // 2) READY 주문 취소
+        for (Long orderId : readyIds) {
+            if (!cancelReady(orderId, "관리자 상품 삭제")) {
+                // 그사이 결제가 시작됨 → 삭제 거부 (트랜잭션 롤백으로 앞에서 취소한 READY도 되돌려짐)
+                if (currentStatus(orderId) != OrderStatus.CANCELLED) {
+                    throw new CustomException(ErrorCode.PAYMENT_IN_PROGRESS);
+                }
+            }
+        }
+
+        // 3) PAID 주문은 그대로 두고 경고만 (구매자는 주문 내역에서 직접 취소해 환불받을 수 있음)
+        for (Long orderId : paidIds) {
+            log.warn("[관리자 상품 삭제] 결제 완료(PAID) 주문이 있는 상품 삭제 - productId: {}, orderId: {} "
+                    + "(환불은 구매자가 직접 취소)", productId, orderId);
+        }
     }
 
     // [트랜잭션 2-a] 환불 완료: CANCELLING → CANCELLED, 결제 REFUNDED, 상품 SALE

@@ -59,8 +59,7 @@ class OrderServiceTest {
                 .version(0L)
                 .build();
 
-        when(userRepository.findById(sellerId))
-                .thenReturn(Optional.of(seller));
+        // [1-E] 구매자 조회는 상품 검증 이후로 옮겨짐 → 본인 상품이면 구매자를 조회하기 전에 거부
         when(productRepository.findByIdWithImages(any()))
                 .thenReturn(Optional.of(product));
 
@@ -87,8 +86,7 @@ class OrderServiceTest {
                 .version(0L)
                 .build();
 
-        when(userRepository.findById(buyerId))
-                .thenReturn(Optional.of(buyer));
+        // [1-E] 구매자 조회는 상품 검증 이후로 옮겨짐 → 판매 완료 상품이면 구매자를 조회하기 전에 거부
         when(productRepository.findByIdWithImages(any()))
                 .thenReturn(Optional.of(product));
 

@@ -597,3 +597,100 @@
 
 - 수수료: 5,132 × 3 / 100 = 153.96 → 153원(정수 내림). 기존 식 `(int)(5132 * 0.03)`과 같다.
 - 판매 정산에 order_id가 기록되고, 거절 환원이 EARN이 아니라 REFUND로 기록되며, balance_after 흐름(5,411 → 4,411 → 5,411)이 users.point와 일치한다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+# [그룹 1-E] 2026-12-19 — 상품 상태 (1-10 READY 만료·본인 재시도, 1-11 판매자/관리자 변경 제한)
+
+설계 근거: BEFORE_CHANGE.md "[개정9] 1-E 확정 설계" (Desktop 크로스체크 + Claude Code 추가 발견)
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 사전 확인 (Desktop 요청)
+- 상품 상태 변경은 모두 엔티티 `updateStatus()`(Dirty Checking)라서 `@Version`이 올라간다. 상품 벌크 UPDATE는 조회수뿐이고, 이건 의도적으로 version을 올리지 않는다(1-12).
+- 소프트 삭제 필터(`@SQLRestriction`/`@Where`)는 없다. 정산 금액은 `order.getTotalPrice()`(주문 시점 스냅샷) 기준이다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-10. READY 만료 배치 + 본인 재시도
+
+**수정한 부분**
+- `PaymentSyncScheduler.expireReadyOrders()`(5분마다, 건별 트랜잭션): READY가 된 지 **30분** 지난 주문 → `OrderStatusUpdater.expireReady(orderId)`(REQUIRES_NEW)
+- `OrderStatusUpdater.cancelReady(orderId, reason)`: 구매자 취소·만료·관리자 삭제가 공유한다. **조건부 UPDATE가 1건일 때만** 결제 CANCELLED, 상품 RESERVED → SALE.
+- `OrderService.createReady()` 재작성
+  - 상품이 RESERVED + 본인 READY 없음 → 409 **`PRODUCT_RESERVED`**(새 코드)
+  - 상품이 RESERVED + 본인 READY 있음 → 기존 주문을 **DELETE 대신 조건부 `READY → CANCELLED`**
+    - 1건이면 상품 RESERVED를 그대로 이어받아 새 주문을 만든다.
+    - 0건이면 상태를 다시 읽는다. CANCELLED(만료 배치가 먼저 처리)면 상품을 다시 읽어 일반 흐름으로 진행하고, 그 외면 409 `PAYMENT_IN_PROGRESS`.
+  - 구매자 조회를 상품 검증 이후로 옮겼다(조건부 UPDATE가 1차 캐시를 비운 뒤 분리된 엔티티를 쓰지 않도록).
+- 쓰이지 않게 된 `OrderRepository.existsByBuyerIdAndProductIdAndStatus`를 제거했다.
+
+**이유**
+- 결제창을 닫으면 취소 API가 호출되지 않아 상품이 **영원히 RESERVED(예약중)**로 남았다.
+- 같은 구매자가 다시 시도해도 "SALE이 아니면 PRODUCT_ALREADY_SOLD"라서 막혔다. 기존 READY를 지우는 코드는 그 뒤에 있어 **실행될 수 없었다**.
+- 다른 사람이 결제 중이어도 "이미 판매된 상품"이라는 틀린 안내가 나갔다.
+- DELETE 방식은 같은 구매자가 다른 탭에서 결제 중인 주문을 지울 수 있었다.
+- 만료 배치와 본인 재시도의 경쟁(Desktop 검토 (가)(나)): 배치가 지면 상품을 건드리면 안 되고, 재시도가 지면 409가 아니라 일반 흐름으로 가야 한다.
+
+**결과**
+- 결제창을 이탈해도 30~35분 안에 상품이 판매중으로 돌아온다. 본인은 언제든 다시 결제할 수 있다.
+- 만료 후 결제를 완료하려 하면 400(취소된 주문)이고 토스 승인을 호출하지 않는다 → 결제창 인증만 된 결제는 토스가 10분 뒤 EXPIRED로 처리한다(돈이 빠지지 않음).
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-11. 판매자 상태 변경·수정·삭제 제한 + 관리자 삭제 규칙
+
+**수정한 부분**
+- `OrderStatus.ACTIVE` = READY / CONFIRMING / PAID / CANCELLING("진행 중인 주문")
+- `ProductService`
+  - `updateStatus`: SOLD 상품이면 400 `PRODUCT_ALREADY_SOLD`, 진행 중인 주문이 있으면 409 **`PRODUCT_HAS_ACTIVE_ORDER`**(새 코드)
+  - `update`(제목·가격·이미지): 진행 중인 주문이 있으면 409
+  - `delete`: 판매자 본인이면 진행 중인 주문이 있을 때 409. 관리자(남의 글)면 관리자 규칙을 거쳐 삭제한다.
+- `OrderStatusUpdater.prepareProductDeletionByAdmin(productId)`(REQUIRED — 삭제와 같은 트랜잭션)
+  - CONFIRMING/CANCELLING이 하나라도 있으면 **먼저** 거부한다(409 `PAYMENT_IN_PROGRESS`, 아무것도 바꾸지 않음).
+  - READY는 조건부 취소한다.
+  - PAID는 `log.warn` 후 허용한다(환불은 **구매자가 직접 취소**).
+- `AdminService.deleteProduct`도 같은 규칙을 쓴다.
+- `OrderRepository.existsByProductIdAndStatusIn`, `findByProductIdAndStatusIn`을 추가했다.
+
+**이유**
+- 판매자가 SOLD → SALE로 되돌려 **같은 상품을 다시 팔 수 있었다**(이중 판매). 구매자가 결제 중인 RESERVED 상품도 SALE로 바꿔 다른 사람이 결제를 시작할 수 있었다.
+- **[결정 변경 — Claude Code 발견] 제목·가격 수정도 막는다.** 원래는 주문이 금액을 스냅샷하므로 허용하기로 했다. 그런데 수정도 `@Version`을 올리므로, 구매자 결제 중에 판매자가 수정하면 토스 승인 뒤 `completePayment`의 상품 SOLD 처리가 version 충돌로 실패한다. 그러면 결제는 됐는데 주문이 CONFIRMING으로 남고 "다른 사용자가 먼저 구매했습니다"라는 틀린 안내가 나간다(1-12와 같은 종류의 문제).
+- 관리자 삭제(Desktop 검토 ③): 사기 게시글은 지워야 하지만, READY를 그대로 두면 삭제 후에도 결제가 진행될 수 있다.
+
+**결과**
+- 판매자는 진행 중인 주문이 있는 상품을 바꾸거나 지울 수 없다. 판매자의 "확인 직후" 구매자가 먼저 예약하면, 판매자의 변경은 version 충돌(409 `PRODUCT_CONFLICT`)로 반영되지 않는다(실제 DB 테스트로 확인).
+- 삭제된 상품이 걸린 PAID 주문도 구매 확정·정산과 환불이 정상 동작한다(소프트 삭제 필터가 없음을 실제 DB로 확인).
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## 1-E 테스트 결과
+- `./gradlew test`: **107개 전부 통과**(실제 MySQL·Redis)
+- 추가한 테스트
+  - `ProductServiceRulesTest` (6개): SOLD 되돌리기 차단 / 결제 중 SALE 변경 차단 / 주문 없으면 수동 RESERVED 허용 / 진행 중 수정 차단 / 판매자 삭제 차단 / 관리자 삭제 경로
+  - `OrderCreateReadyTest` (4개): 다른 구매자 결제 중이면 `PRODUCT_RESERVED` / 본인 재시도 시 RESERVED 이어받기(DELETE 안 함) / **(가) 만료 배치가 먼저면 일반 흐름** / 기존 주문이 결제 중이 됐으면 409
+  - `ProductOrderStateIntegrationTest` (7개, 실제 DB): 만료 시 CANCELLED·SALE / **(나) 재시도가 먼저면 늦은 만료가 새 예약을 풀지 않음** / `PRODUCT_RESERVED` / **판매자 확인 직후 구매자 예약 → 판매자 변경 version 충돌** / 관리자 삭제 READY 취소 / CONFIRMING이면 삭제 거부 + 무변경 / PAID 상품 삭제 후 확정·환불 정상
+- `OrderServiceTest` 2개: 구매자 조회가 상품 검증 뒤로 옮겨져, 쓰이지 않는 구매자 스텁을 제거했다.
+- 참고: 테스트 중 증분 컴파일이 꼬여 `NoClassDefFoundError(OrderStatusUpdater)`가 났다. 코드 문제가 아니라 빌드 산출물 문제였고, `./gradlew clean` 후 해결됐다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+## [1-E E2E] 2026-12-19 — 판매자 naver(id 1), 구매자 gmail(id 2), 다른 구매자 관리자 계정(id 3), 상품 "4321"(id 2)
+
+| 확인 | 결과 |
+|---|---|
+| 결제창에서 X로 닫기 | 프론트가 `USER_CANCEL`을 받아 바로 취소 API 호출 → `결제 전 주문 취소(구매자 취소)` (주문 241~246, 248). 결제는 **CANCELLED**(REFUNDED 아님), 상품은 바로 판매중 |
+| 다른 구매자가 결제창을 연 상태에서 구매 시도 | **409 "다른 구매자가 결제를 진행하고 있습니다"**(이전: "이미 판매된 상품입니다") |
+| 결제창이 열린 상태(READY)에서 판매자가 상태 변경 | **409 "진행 중인 주문이 있어 변경하거나 삭제할 수 없습니다"** |
+| 결제창이 떠 있을 때 **브라우저 탭 자체를 닫기**(취소 API 미호출) | 주문 249 **READY 유지**, 상품 **RESERVED** → 예전 코드에서는 이 상태로 영원히 묶였던 상황 재현 |
+| 주문 249의 updated_at을 30분 이전으로 당긴 뒤 만료 배치 대기 | **02:58:56 배치 처리 → 주문 CANCELLED / 결제 CANCELLED / 상품 SALE** |
+
+**확인하지 못한 것 (프론트 제약)**
+- 본인 재시도(상품이 RESERVED이고 내 READY 주문이 있을 때 다시 구매): 프론트가 판매중이 아닌 상품의 구매 버튼을 숨겨서 화면에서는 시도할 수 없다.
+- 백엔드는 단위 테스트(`OrderCreateReadyTest`)와 실제 DB 통합 테스트(`ProductOrderStateIntegrationTest`)로 검증했다.
+- 화면 지원은 프론트 후속 작업이다(아래 BEFORE_CHANGE 항목).
+
+**덧붙여 발견한 것 — 로컬 MySQL 컨테이너 시간대가 UTC**
+- 시각을 당길 때 MySQL `NOW()`가 `2026-12-18 17:24`(UTC)로 나왔다. 앱은 `serverTimezone=Asia/Seoul`로 한국시간을 기록한다.
+- 1-B에서 조건부 UPDATE의 시각을 DB `NOW()`가 아니라 **Java `LocalDateTime.now()`**로 넣기로 한 결정(Desktop 개정4)이 실제로 맞았다. DB `NOW()`였다면 로컬에서 "N분 경과" 판단이 9시간 어긋났다.
+- 운영은 앱과 MySQL 모두 `Asia/Seoul`(사용자 확인). `docs/sql/1-18_point_backfill.sql` STEP 4의 `NOW()`에 대해서는 실행 전 시간대 확인 문구를 추가했다.

@@ -25,6 +25,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.UUID;
 
@@ -144,34 +145,64 @@ public class OrderService {
     @Transactional
     public OrderResponse createReady(Long buyerId, OrderCreateRequest request) {
 
-        User buyer = userRepository.findById(buyerId)
-                .orElseThrow(() -> new CustomException(ErrorCode.USER_NOT_FOUND));
-
         Product product = productRepository.findByIdWithImages(request.getProductId())
                 .orElseThrow(() -> new CustomException(ErrorCode.PRODUCT_NOT_FOUND));
 
         if (product.getSeller().getId().equals(buyerId)) {
             throw new CustomException(ErrorCode.CANNOT_BUY_OWN_PRODUCT);
         }
-        if (product.getStatus() != ProductStatus.SALE) {
-            throw new CustomException(ErrorCode.PRODUCT_ALREADY_SOLD);
-        }
-        if (orderRepository.existsByBuyerIdAndProductIdAndStatus(
-                buyerId, product.getId(), OrderStatus.PAID)) {
-            throw new CustomException(ErrorCode.ALREADY_PURCHASED);
+
+        // [1-E] 상품이 RESERVED인 경우: 본인 재시도인지 확인
+        //   이전 코드는 "SALE이 아니면 PRODUCT_ALREADY_SOLD"라서, 결제창을 닫았다 다시 시도하는 본인도 막혔고
+        //   (기존 READY를 지우는 코드는 그 뒤에 있어 실행될 수 없었음),
+        //   다른 사람이 결제 중일 때도 "이미 판매된 상품"이라는 틀린 안내가 나갔음
+        boolean keepReservation = false;   // true = 본인 기존 주문을 취소하고 RESERVED를 그대로 이어받음
+        if (product.getStatus() == ProductStatus.RESERVED) {
+            Orders myReadyOrder = orderRepository.findByBuyerIdAndProductIdAndStatus(
+                            buyerId, product.getId(), OrderStatus.READY)
+                    // 내 READY 주문이 없음 = 다른 구매자가 결제 중
+                    .orElseThrow(() -> new CustomException(ErrorCode.PRODUCT_RESERVED));
+
+            // 기존 주문을 DELETE하지 않고 조건부 READY → CANCELLED (기록이 남고, 결제 중인 주문을 지우는 사고 방지)
+            //   이전 DELETE 방식은 같은 구매자가 다른 탭에서 그 주문을 결제하는 중이면(CONFIRMING 전환 중)
+            //   진행 중인 주문을 지워버릴 수 있었음
+            int cancelled = orderRepository.updateStatusIf(
+                    myReadyOrder.getId(), OrderStatus.READY, OrderStatus.CANCELLED, LocalDateTime.now());
+
+            if (cancelled == 1) {
+                paymentRepository.findByOrderId(myReadyOrder.getId()).ifPresent(Payment::fail);
+                // 상품은 RESERVED 유지 → SALE로 풀었다 다시 잡지 않으므로 다른 사람이 끼어들 틈이 없음
+                keepReservation = true;
+            } else {
+                // 0건: 다른 경로가 먼저 상태를 바꿈 → 지금 상태로 판단
+                OrderStatus current = orderRepository.findById(myReadyOrder.getId())
+                        .map(Orders::getStatus)
+                        .orElse(OrderStatus.CANCELLED);
+                if (current != OrderStatus.CANCELLED) {
+                    // CONFIRMING 등: 그 주문으로 결제가 진행 중 → 새 주문을 만들지 않음
+                    throw new CustomException(ErrorCode.PAYMENT_IN_PROGRESS);
+                }
+                // CANCELLED: 만료 배치가 먼저 취소하고 상품을 SALE로 돌려놓음 → 아래 일반 구매 흐름으로 진행
+                //   (409를 주면 안 됨 — Desktop 검토 (가))
+            }
+
+            // 조건부 UPDATE가 1차 캐시를 비웠으므로(clearAutomatically) 상품을 다시 조회
+            product = productRepository.findByIdWithImages(request.getProductId())
+                    .orElseThrow(() -> new CustomException(ErrorCode.PRODUCT_NOT_FOUND));
         }
 
+        if (!keepReservation) {
+            if (product.getStatus() == ProductStatus.RESERVED) {
+                throw new CustomException(ErrorCode.PRODUCT_RESERVED);
+            }
+            if (product.getStatus() != ProductStatus.SALE) {
+                throw new CustomException(ErrorCode.PRODUCT_ALREADY_SOLD);
+            }
+        }
 
-        // 이전에 READY 상태로 중단된 주문이 있으면 Payment 먼저 삭제 후 Order 삭제
-        // 이유: 결제창 열었다가 취소하고 다시 시도하는 경우 중복 주문 방지
-        // Payment 먼저 삭제하는 이유: Orders → Payment FK 제약 조건 (부모 삭제 전 자식 삭제)
-        orderRepository.findByBuyerIdAndProductIdAndStatus(
-                        buyerId, product.getId(), OrderStatus.READY)
-                .ifPresent(oldOrder -> {
-                    paymentRepository.findByOrderId(oldOrder.getId())
-                            .ifPresent(paymentRepository::delete);
-                    orderRepository.delete(oldOrder);
-                });
+        // 구매자는 위의 1차 캐시 비우기 이후에 조회 (분리된 엔티티를 새 주문에 연결하지 않도록)
+        User buyer = userRepository.findById(buyerId)
+                .orElseThrow(() -> new CustomException(ErrorCode.USER_NOT_FOUND));
 
         // 토스용 고유 주문번호 생성 (UUID 앞 8자 + timestamp)
         // DB auto-increment id를 쓰지 않는 이유:
@@ -213,7 +244,10 @@ public class OrderService {
         //
         // 이전에는 이 호출을 try/catch로 감쌌지만, version 충돌은 updateStatus() 호출 시점이 아니라
         // 트랜잭션 커밋(flush) 시점에 발생하므로 catch 블록은 절대 실행되지 않는 코드였음 → 제거
-        product.updateStatus(ProductStatus.RESERVED);
+        // 본인 재시도로 RESERVED를 이어받은 경우에는 상품을 건드리지 않음
+        if (!keepReservation) {
+            product.updateStatus(ProductStatus.RESERVED);
+        }
 
         return OrderResponse.from(order, payment);
     }

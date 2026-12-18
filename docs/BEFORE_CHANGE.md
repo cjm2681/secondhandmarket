@@ -1,6 +1,6 @@
 # 수정 예정 사항 (BEFORE_CHANGE)
 
-> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 8회 반영)
+> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 9회 반영)
 > 범위: 백엔드 전체 (프론트엔드는 이후 별도 진행 — 맨 아래 "프론트 후속 작업" 참고)
 > 진행 방식: 그룹 1 → 2 → 3 → 4 순서로 수정하고, 그룹마다 테스트를 실행한 뒤 결과를 보고한다.
 > 결정 사항: PAID 주문 취소 시 **토스 결제취소 API를 호출해 실제로 환불**한다.
@@ -292,6 +292,54 @@
 - **문제**: `PATCH /api/products/{id}/status`는 "SOLD로 변경"만 막는다. SOLD → SALE, 진행 중인 주문이 있을 때 RESERVED → SALE이 가능하다. 삭제도 마찬가지다.
 - **수정**: SOLD 상품은 상태를 바꿀 수 없게 한다. READY/CONFIRMING/PAID/CANCELLING 주문이 있으면 상태 변경과 삭제를 막는다(새 에러코드 `PRODUCT_HAS_ACTIVE_ORDER`).
 
+#### [개정9] 1-E 확정 설계 (Desktop 검토 + Claude Code 추가 발견 반영)
+
+**사전 확인 (코드 grep, 2026-12-19)**
+- 상품 상태 변경은 **모두 엔티티 `updateStatus()` + Dirty Checking** → `@Version`이 자동으로 올라간다.
+  - Product를 바꾸는 JPQL 벌크 UPDATE는 조회수 하나뿐이고, 이것은 의도적으로 version을 올리지 않는다(1-12).
+  - → "상품 상태를 바꾸는 벌크 UPDATE에는 version + 1" 규칙은 현재 해당하는 곳이 없다. 앞으로 생기면 지킨다.
+- `@SQLRestriction` / `@Where` 같은 소프트 삭제 필터는 없다 → 삭제된 상품이 걸린 주문도 `order.getProduct()`가 정상 동작한다(테스트로 확인).
+- 정산 금액은 `order.getTotalPrice()`(주문 시점 스냅샷) 기준이다.
+
+**1-10. READY 만료 + 본인 재시도**
+- 만료 배치 `expireReadyOrders`(5분 주기, `@Transactional` 없음): READY가 된 지 30분 지난 주문마다 `OrderStatusUpdater.expireReady(orderId)`(REQUIRES_NEW)를 호출한다.
+  - 조건부 `READY → CANCELLED`가 **1건일 때만** 결제 CANCELLED, 상품 RESERVED → SALE.
+  - 0건이면(그사이 결제 시작, 본인 재시도로 취소 등) 상품을 건드리지 않는다.
+- `createReady` 재작성
+  - 상품이 SALE이면 일반 흐름(주문 생성 + RESERVED, `@Version`으로 동시 예약 1명만 성공)
+  - 상품이 RESERVED면
+    - 본인의 READY 주문이 없음 → 409 `PRODUCT_RESERVED`(새 코드, "다른 구매자가 결제를 진행하고 있습니다")
+    - 본인의 READY 주문이 있음 → 기존 주문을 **DELETE 대신 조건부 `READY → CANCELLED`**(결제 CANCELLED)
+      - 1건: 상품 **RESERVED 유지**(SALE로 풀었다 다시 잡지 않음 → 다른 사람이 끼어들 틈 없음), 새 주문 생성
+      - 0건 → 기존 주문 상태를 다시 읽음
+        - CANCELLED(만료 배치가 먼저 취소, 상품은 SALE로 복구됨) → 상품을 다시 읽어 **일반 흐름으로 진행**(409 아님 — Desktop 지적)
+        - 그 외(CONFIRMING 등) → 409 `PAYMENT_IN_PROGRESS`
+  - 상품이 SOLD → 400 `PRODUCT_ALREADY_SOLD`
+
+**1-11. 판매자 변경/삭제 제한**
+- 진행 중인 주문 = READY / CONFIRMING / PAID / CANCELLING
+- 판매자 상태 변경
+  - SOLD 상품은 변경 불가(`PRODUCT_ALREADY_SOLD`)
+  - SOLD로의 직접 변경 불가(기존 `CANNOT_SET_SOLD_DIRECTLY`)
+  - 진행 중인 주문이 있으면 409 `PRODUCT_HAS_ACTIVE_ORDER`
+- 판매자 삭제: 진행 중인 주문이 있으면 409 `PRODUCT_HAS_ACTIVE_ORDER`
+- **[개정9 — 결정 변경] 판매자의 제목·가격·이미지 수정도 진행 중인 주문이 있으면 막는다**
+  - 이전 결정: 주문은 금액을 스냅샷하므로 수정을 허용한다.
+  - 변경 이유(Claude Code 발견): 수정도 상품 `@Version`을 올린다. 구매자 결제 중(CONFIRMING)에 판매자가 제목을 고치면, 토스 승인이 끝난 뒤 `completePayment`의 상품 SOLD 처리가 **version 충돌로 실패**한다. 그러면 주문은 CONFIRMING으로 남고(배치가 몇 분 뒤 복구), 구매자는 "다른 사용자가 먼저 구매했습니다"라는 **틀린 메시지**를 받는다. 1-12(조회수)와 같은 종류의 문제가 다른 경로로 생기는 것이다.
+  - 결제가 진행 중인 게시글은 수정할 수 없는 것이 서비스 동작으로도 자연스럽다.
+- 경쟁: 판매자가 "진행 중 주문 없음"을 확인한 직후 구매자 `createReady`가 먼저 커밋하면, 판매자의 상품 UPDATE는 version 불일치로 409가 된다(REPEATABLE READ 스냅샷 + `@Version`). 동시성 테스트로 확인한다.
+
+**관리자 삭제 (주문 상태별 — Desktop 제안)**
+
+| 진행 중 주문 | 처리 |
+|---|---|
+| READY | 삭제할 때 조건부 `READY → CANCELLED`(결제 CANCELLED). 0건이면 다시 확인 |
+| CONFIRMING / CANCELLING | 삭제 거부, 409 `PAYMENT_IN_PROGRESS`("결제 처리 중, 잠시 후 다시") |
+| PAID | 삭제 허용 + `log.warn`. 환불은 **구매자가 직접 취소**한다(관리자 대리 환불 기능은 없음) |
+
+- 관리자 삭제 경로 두 곳(`AdminService.deleteProduct`, `ProductService.delete`의 ADMIN 분기)이 같은 규칙(`OrderStatusUpdater.prepareProductDeletionByAdmin`)을 쓴다.
+- 테스트: 삭제된 상품이 걸린 PAID 주문도 취소·확정이 정상 동작한다.
+
 ### 1-12. 상품 조회만 해도 결제가 실패할 수 있음 🟠
 - **문제**: 조회수 증가가 Dirty Checking 방식이라 `@Version`도 올라간다.
 - **시나리오**: 결제 진행 중에 다른 사람이 조회 → version 충돌 → 토스 승인은 끝났는데 DB 반영 실패. `createReady`도 "다른 사용자가 먼저 구매"로 잘못 실패한다. 동시 조회 시 조회수 누락도 생긴다.
@@ -530,6 +578,7 @@
 - 새 에러코드 메시지(`ORDER_INVALID_STATUS`, `PRODUCT_HAS_ACTIVE_ORDER`, 인증 시도 초과, 재발송 쿨다운, 로그인 잠금)를 처리한다.
 - 2-11을 수정한 뒤 댓글 삭제 버튼 표시가 맞는지 확인한다.
 - [개정3] `PaymentSuccessPage.jsx`의 catch는 지금 어떤 에러든 `/payment/pending`(처리 중)으로 보낸다(36~38번 줄 확인함). 2-13의 `code`/상태코드로 구분해서, 확실한 실패는 실패 페이지로, `PAYMENT_IN_PROGRESS`만 pending 페이지로 보낸다.
+- [2026-12-19] **본인 결제 이어하기**: 상품이 RESERVED면 구매 버튼이 숨겨져, 결제 도중 탭을 닫은 구매자가 30분 동안 다시 결제할 수 없다(백엔드는 본인 READY가 있으면 재시도를 허용함). 상품 상세 응답에 "내 진행 중 주문이 있는지"(예: `myReadyOrderId`)를 추가하고, 본인에게는 "결제 이어하기" 버튼을 보여준다. → 백엔드 응답 필드 추가가 필요하므로 프론트 작업 때 함께 진행한다.
 - [2026-12-19] 주문 내역 화면에 **주문번호가 표시되지 않는다**. 백엔드 응답(`OrderResponse`)에는 이미 `orderId`와 `tossOrderId`가 있고, 프론트(`MyOrdersPage.jsx`)는 `order.orderId`를 key와 버튼 동작에만 쓴다 → 카드에 주문번호(`tossOrderId` 권장, 고객 문의 시 토스 결제 내역과 맞춰 볼 수 있음)를 표시한다.
 - [개정3] 주문 취소가 CANCELLING을 거치므로, 취소 버튼을 누른 뒤 "환불 처리 중" 안내를 보여주고 버튼을 비활성화한다(`MyOrdersPage.jsx`).
 - `ProductDetailPage.jsx`에 남아 있는 레거시 `createOrder` import와 `api/order.js`의 `createOrder`를 제거한다.

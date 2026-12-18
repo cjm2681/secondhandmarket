@@ -1,5 +1,8 @@
 package com.secondHand.SecondHandMarket.domain.product.service;
 
+import com.secondHand.SecondHandMarket.domain.order.entity.OrderStatus;
+import com.secondHand.SecondHandMarket.domain.order.repository.OrderRepository;
+import com.secondHand.SecondHandMarket.domain.order.service.OrderStatusUpdater;
 import com.secondHand.SecondHandMarket.domain.product.dto.*;
 import com.secondHand.SecondHandMarket.domain.product.entity.Product;
 import com.secondHand.SecondHandMarket.domain.product.entity.ProductImage;
@@ -41,6 +44,10 @@ public class ProductService {
     private final ImageService imageService;
 
     private final RedisTemplate<String, String> redisTemplate;
+
+    // [1-E] 진행 중인 주문 확인 / 관리자 삭제 시 주문 정리
+    private final OrderRepository orderRepository;
+    private final OrderStatusUpdater orderStatusUpdater;
 
     // 판매글 등록
     @Transactional
@@ -157,6 +164,11 @@ public class ProductService {
         Product product = getProductOrThrow(productId);
         checkOwnership(product, requestUserId);   // 본인 글인지 확인
 
+        // [1-E] 진행 중인 주문이 있으면 수정 불가
+        //   수정도 상품 @Version을 올림 → 구매자 결제 중(CONFIRMING)에 수정하면 토스 승인 후
+        //   completePayment의 상품 SOLD 처리가 version 충돌로 실패 (결제는 됐는데 "다른 사용자가 먼저 구매" 안내)
+        checkNoActiveOrder(productId);
+
         product.update(request.getTitle(), request.getDescription(), request.getPrice());
 
         // 새 이미지가 있으면 기존 이미지 삭제 후 교체
@@ -182,16 +194,40 @@ public class ProductService {
     }
 
     // 판매글 삭제 (소프트 삭제)
+    //
+    // [1-E] 삭제 규칙
+    //   판매자 본인: 진행 중인 주문이 있으면 삭제 불가 (409 PRODUCT_HAS_ACTIVE_ORDER)
+    //   관리자(본인 글이 아닐 때): 사기 게시글 등은 지워야 하므로 허용하되, 주문 상태별로 정리
+    //     (AdminService.deleteProduct와 같은 규칙 — OrderStatusUpdater.prepareProductDeletionByAdmin)
     @Transactional
     public void delete(Long productId, Long requestUserId, String role) {
         Product product = getProductOrThrow(productId);
+        boolean isOwner = product.getSeller().getId().equals(requestUserId);
 
         // 본인 또는 어드민만 삭제 가능
-        if (!product.getSeller().getId().equals(requestUserId) && !role.equals("ADMIN")) {
+        if (!isOwner && !role.equals("ADMIN")) {
             throw new CustomException(ErrorCode.PRODUCT_FORBIDDEN);
         }
 
+        if (isOwner) {
+            checkNoActiveOrder(productId);
+        } else {
+            // 관리자 삭제: READY 취소 / 결제·환불 처리 중이면 거부 / PAID는 경고 후 허용
+            orderStatusUpdater.prepareProductDeletionByAdmin(productId);
+            // 위에서 조건부 UPDATE가 1차 캐시를 비웠을 수 있으므로 상품을 다시 조회
+            product = getProductOrThrow(productId);
+        }
+
         product.delete();  // is_deleted = true
+    }
+
+    // [1-E] 진행 중인 주문(READY/CONFIRMING/PAID/CANCELLING)이 있으면 판매자 변경 불가
+    //   경쟁 상황(확인 직후 구매자가 주문)은 상품 @Version이 막음:
+    //   구매자 createReady가 먼저 커밋되면 판매자의 상품 UPDATE는 version 불일치로 409 PRODUCT_CONFLICT
+    private void checkNoActiveOrder(Long productId) {
+        if (orderRepository.existsByProductIdAndStatusIn(productId, OrderStatus.ACTIVE)) {
+            throw new CustomException(ErrorCode.PRODUCT_HAS_ACTIVE_ORDER);
+        }
     }
 
     // 내 판매글 목록
@@ -226,6 +262,16 @@ public class ProductService {
         if (request.getStatus() == ProductStatus.SOLD) {
             throw new CustomException(ErrorCode.CANNOT_SET_SOLD_DIRECTLY);
         }
+
+        // [1-E] 판매 완료된 상품은 되돌릴 수 없음
+        //   이전에는 "SOLD로 바꾸기"만 막아서, SOLD → SALE로 되돌려 같은 상품을 다시 팔 수 있었음 (이중 판매)
+        if (product.getStatus() == ProductStatus.SOLD) {
+            throw new CustomException(ErrorCode.PRODUCT_ALREADY_SOLD);
+        }
+
+        // [1-E] 진행 중인 주문이 있으면 변경 불가
+        //   예) 구매자가 결제 중(RESERVED)인데 판매자가 SALE로 바꾸면 다른 사람도 결제를 시작할 수 있었음
+        checkNoActiveOrder(productId);
 
         product.updateStatus(request.getStatus());
         return ProductResponse.from(product);
