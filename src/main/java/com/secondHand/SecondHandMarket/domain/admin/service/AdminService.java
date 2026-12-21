@@ -5,6 +5,7 @@ import com.secondHand.SecondHandMarket.domain.board.entity.Board;
 import com.secondHand.SecondHandMarket.domain.board.entity.Comment;
 import com.secondHand.SecondHandMarket.domain.board.repository.BoardRepository;
 import com.secondHand.SecondHandMarket.domain.board.repository.CommentRepository;
+import com.secondHand.SecondHandMarket.domain.order.service.OrderStatusUpdater;
 import com.secondHand.SecondHandMarket.domain.product.entity.Product;
 import com.secondHand.SecondHandMarket.domain.product.repository.ProductRepository;
 import com.secondHand.SecondHandMarket.domain.user.Repository.UserRepository;
@@ -32,6 +33,7 @@ public class AdminService {
     private final ProductRepository productRepository;
     private final BoardRepository boardRepository;
     private final CommentRepository commentRepository;
+    private final OrderStatusUpdater orderStatusUpdater;
 
     // 전체 회원 목록 조회
     public Page<AdminUserResponse> getUsers(String keyword, int page) {
@@ -72,8 +74,18 @@ public class AdminService {
     // 판매글 삭제 (소프트 삭제)
     // DB에서 실제 삭제하지 않고 is_deleted = true 로 표시만 함
     // 이유: 주문/결제 이력이 연결되어 있어 실제 삭제 시 데이터 정합성 문제 발생 가능
+    //
+    // [1-E] 진행 중인 주문은 상태별로 정리 (OrderStatusUpdater.prepareProductDeletionByAdmin)
+    //   READY → 취소, CONFIRMING/CANCELLING → 삭제 거부(409), PAID → 경고 로그 후 삭제 허용(환불은 구매자가 직접 취소)
     @Transactional
     public void deleteProduct(Long productId) {
+        productRepository.findById(productId)
+                .filter(p -> !p.isDeleted())
+                .orElseThrow(() -> new CustomException(ErrorCode.PRODUCT_NOT_FOUND));
+
+        orderStatusUpdater.prepareProductDeletionByAdmin(productId);
+
+        // 주문 정리 중 조건부 UPDATE가 1차 캐시를 비웠을 수 있으므로 상품을 다시 조회
         Product product = productRepository.findById(productId)
                 .filter(p -> !p.isDeleted())
                 .orElseThrow(() -> new CustomException(ErrorCode.PRODUCT_NOT_FOUND));

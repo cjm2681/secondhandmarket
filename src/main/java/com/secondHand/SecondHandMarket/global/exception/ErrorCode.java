@@ -23,6 +23,10 @@ public enum ErrorCode {
     // 500 INTERNAL_SERVER_ERROR → 서버 내부 오류
 
 
+    // 공통
+    // INVALID_INPUT: @Valid 검증 실패 (응답 message는 첫 번째 필드 오류 문구로 대체됨)
+    INVALID_INPUT(HttpStatus.BAD_REQUEST, "입력값 오류입니다"),
+
     // User
     DUPLICATE_EMAIL(HttpStatus.CONFLICT, "이미 사용 중인 이메일입니다"),
     DUPLICATE_NICKNAME(HttpStatus.CONFLICT, "이미 사용 중인 닉네임입니다"),
@@ -63,6 +67,12 @@ public enum ErrorCode {
     // CANNOT_SET_SOLD_DIRECTLY: SOLD 상태는 주문 흐름을 통해서만 변경 가능
     //   판매자가 직접 SOLD로 바꾸면 결제 없이 상품이 품절 처리되는 문제 방지
     CANNOT_SET_SOLD_DIRECTLY(HttpStatus.BAD_REQUEST, "판매완료는 직접 변경할 수 없습니다"),
+    // [1-E] PRODUCT_RESERVED: 다른 구매자의 결제(READY 주문)가 진행 중이라 구매할 수 없음
+    //   이전에는 PRODUCT_ALREADY_SOLD("이미 판매된 상품입니다")를 반환해 사실과 다른 안내였음
+    PRODUCT_RESERVED(HttpStatus.CONFLICT, "다른 구매자가 결제를 진행하고 있습니다"),
+    // [1-E] PRODUCT_HAS_ACTIVE_ORDER: 진행 중인 주문(READY/CONFIRMING/PAID/CANCELLING)이 있어 판매자가 변경/삭제할 수 없음
+    //   예) 판매 완료된 상품을 판매중으로 되돌려 다시 판매(이중 판매), 결제 중 수정으로 결제 반영 실패 등을 방지
+    PRODUCT_HAS_ACTIVE_ORDER(HttpStatus.CONFLICT, "진행 중인 주문이 있어 변경하거나 삭제할 수 없습니다"),
 
     // 자유게시판, 댓글
     BOARD_NOT_FOUND(HttpStatus.NOT_FOUND, "존재하지 않는 게시글입니다"),
@@ -78,12 +88,30 @@ public enum ErrorCode {
     //   클라이언트가 amount 조작 시 서버에서 DB 저장값과 비교 후 이 에러 반환
     ORDER_NOT_FOUND(HttpStatus.NOT_FOUND, "존재하지 않는 주문입니다"),
     ORDER_FORBIDDEN(HttpStatus.FORBIDDEN, "주문 조회 권한이 없습니다"),
-    ORDER_CANNOT_CANCEL(HttpStatus.BAD_REQUEST, "결제 완료된 주문만 취소할 수 있습니다"),
     PRODUCT_ALREADY_SOLD(HttpStatus.BAD_REQUEST, "이미 판매된 상품입니다"),
     CANNOT_BUY_OWN_PRODUCT(HttpStatus.BAD_REQUEST, "본인 상품은 구매할 수 없습니다"),
     ALREADY_PURCHASED(HttpStatus.BAD_REQUEST, "이미 구매한 상품이거나 취소한 상품입니다"),
     PAYMENT_NOT_FOUND(HttpStatus.NOT_FOUND, "결제 정보가 존재하지 않습니다"),
     PRODUCT_CONFLICT(HttpStatus.CONFLICT, "다른 사용자가 먼저 구매했습니다. 다시 시도해주세요"),
+
+    // [1-B] 결제 승인 상태 관련
+    // ORDER_INVALID_STATUS: 결제 승인을 할 수 없는 상태 (취소됨, 이미 확정됨 등)
+    //   예: 주문 취소 후 이전 결제창의 성공 콜백이 늦게 도착한 경우 → 승인하지 않고 거부 (이중 판매 방지)
+    ORDER_INVALID_STATUS(HttpStatus.BAD_REQUEST, "결제를 진행할 수 없는 주문 상태입니다"),
+    // PAYMENT_IN_PROGRESS: 결제 결과를 아직 확정할 수 없는 상태 (CONFIRMING 유지)
+    //   - 같은 주문에 승인 요청이 또 들어온 경우 (더블클릭, 새로고침)
+    //   - 토스 응답을 못 받았거나 결과가 애매해서 배치/웹훅의 확인을 기다리는 경우
+    //   409를 쓰는 이유: 2xx(예: 202)면 axios가 성공으로 처리해 프론트가 "결제 완료"를 띄움
+    //   409면 기존 프론트의 catch → /payment/pending(처리 중) 화면으로 이동해 안전함
+    PAYMENT_IN_PROGRESS(HttpStatus.CONFLICT, "결제를 처리하고 있습니다. 잠시 후 주문 내역에서 확인해주세요"),
+
+    // [1-C] 환불(결제 취소) 관련
+    // REFUND_IN_PROGRESS: 환불 결과를 아직 확정할 수 없음 (CANCELLING 유지 → 배치가 확정)
+    //   - 이미 환불 진행 중인 주문에 취소를 또 누른 경우(더블클릭)
+    //   - 토스 취소 API 응답을 못 받았거나(타임아웃/5xx), 토스가 아직 처리 중인 경우
+    REFUND_IN_PROGRESS(HttpStatus.CONFLICT, "환불을 처리하고 있습니다. 잠시 후 주문 내역에서 확인해주세요"),
+    // PAYMENT_CANCEL_FAILED: 토스가 취소를 확실히 거절했고, 조회해도 결제가 그대로(DONE) → 주문은 PAID로 복구
+    PAYMENT_CANCEL_FAILED(HttpStatus.BAD_REQUEST, "결제 취소에 실패했습니다. 잠시 후 다시 시도해주세요"),
 
     // 구매 확정 불가 메세지
     ORDER_CANNOT_CONFIRM(HttpStatus.BAD_REQUEST, "결제 완료 상태에서만 구매 확정이 가능합니다"),

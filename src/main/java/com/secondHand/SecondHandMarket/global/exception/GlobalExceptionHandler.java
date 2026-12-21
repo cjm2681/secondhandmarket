@@ -27,7 +27,7 @@ public class GlobalExceptionHandler {
     public ResponseEntity<ApiResponse<Void>> handleCustomException(CustomException e) {
         return ResponseEntity
                 .status(e.getErrorCode().getHttpStatus())
-                .body(ApiResponse.fail(e.getMessage()));
+                .body(ApiResponse.fail(e.getErrorCode()));
     }
 
     // MethodArgumentNotValidException: @Valid 검증 실패 시 발생
@@ -41,18 +41,21 @@ public class GlobalExceptionHandler {
                 .map(FieldError::getDefaultMessage)
                 .filter(Objects::nonNull)
                 .findFirst()
-                .orElse("입력값 오류입니다");
+                .orElse(ErrorCode.INVALID_INPUT.getMessage());
 
+        // code는 INVALID_INPUT, message는 필드별 오류 문구 (예: "이메일 형식이 아닙니다")
         return ResponseEntity
-                .status(HttpStatus.BAD_REQUEST)
-                .body(ApiResponse.fail(message));
+                .status(ErrorCode.INVALID_INPUT.getHttpStatus())
+                .body(ApiResponse.fail(ErrorCode.INVALID_INPUT, message));
     }
 
+    // 낙관적 락(@Version) 충돌: 커밋 시점에 다른 트랜잭션이 먼저 같은 상품을 변경한 경우
+    // 예: 여러 명이 동시에 같은 상품 구매 예약 → 먼저 커밋한 1명만 성공, 나머지는 여기로 옴
     @ExceptionHandler({OptimisticLockException.class, ObjectOptimisticLockingFailureException.class})
     public ResponseEntity<ApiResponse<Void>> handleOptimisticLock(Exception e) {
         return ResponseEntity
-                .status(HttpStatus.CONFLICT)
-                .body(ApiResponse.fail(ErrorCode.PRODUCT_CONFLICT.getMessage()));
+                .status(ErrorCode.PRODUCT_CONFLICT.getHttpStatus())
+                .body(ApiResponse.fail(ErrorCode.PRODUCT_CONFLICT));
     }
 
 }
