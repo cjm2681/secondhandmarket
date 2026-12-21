@@ -2,6 +2,7 @@
 
 > 작성: 2026-12-19 / Claude Code + Claude Desktop 크로스체크
 > 대상: `feat/claude-code-work` → `main` (main push 시 GitHub Actions가 자동 배포 — CI에서 테스트는 돌지 않음, 테스트는 로컬에서 109개 통과)
+> 서버 컨테이너 이름: MySQL = `secondhand-mysql` (로컬 Docker Desktop은 `mysql`)
 > 원칙: **백엔드만 먼저 배포**한다. 프론트는 나중에 해도 안전하다(처리 중/실패 응답이 409·400이라 기존 프론트는 pending 화면으로 보냄).
 
 ---
@@ -10,8 +11,8 @@
 
 | # | 항목 | 명령 / 방법 | 확인할 것 |
 |---|---|---|---|
-| 1 | **DB 전체 백업** | `docker exec mysql mysqldump -u<user> -p --single-transaction secondhandmarket > ~/backup_before_group1_$(date +%Y%m%d%H%M).sql` | 파일이 생겼고 크기가 0이 아닌지. 보정용 3개 테이블 백업과는 별개 |
-| 2 | **시간대** | MySQL: `SELECT NOW(), @@global.time_zone, @@session.time_zone;` / 백엔드 컨테이너: `docker exec <backend> date` | 둘 다 한국시간인지. 코드는 Java 시각만 쓰므로 달라도 배치 판단은 맞지만, 보정 SQL의 `NOW()`와 로그 해석에 필요. 로컬 Docker MySQL은 UTC였음 |
+| 1 | **DB 전체 백업** | `docker exec secondhand-mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqldump -uroot --single-transaction --routines --triggers --default-character-set=utf8mb4 secondhandmarket' > ~/backup_before_group1_$(date +%Y%m%d%H%M).sql && echo "백업 성공"` | `tail -n 1 <파일>`이 `-- Dump completed on ...`인지(실패해도 `>`는 빈/부분 파일을 만듦), `grep -c "CREATE TABLE" <파일>`로 테이블 수 확인. 비밀번호는 `-p` 대신 `MYSQL_PWD`(명령줄 경고·프로세스 목록 노출 방지). 보정용 3개 테이블 백업과는 별개 |
+| 2 | **시간대** | MySQL: `docker exec secondhand-mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -e "SELECT NOW(), @@global.time_zone, @@session.time_zone;"'` / 백엔드 컨테이너: `docker exec <backend> date` | 둘 다 한국시간인지. 코드는 Java 시각만 쓰므로 달라도 배치 판단은 맞지만, 보정 SQL의 `NOW()`와 로그 해석에 필요. 로컬 Docker MySQL은 UTC였음 |
 | 3 | **토스 키 짝** | 서버 `TOSS_SECRET_KEY` 앞부분, 프론트 빌드의 `VITE_TOSS_CLIENT_KEY` 앞부분 | `test_sk_` ↔ `test_ck_`(또는 둘 다 live). 짝이 다르면 결제 승인이 항상 실패 |
 | 4 | **웹훅 URL** | 토스 개발자센터 → 웹훅 | `https://shmarket.kro.kr/api/webhook/toss`로 등록되어 있는지 |
 | 5 | **주문 상태 분포** | `SELECT status, COUNT(*) FROM orders GROUP BY status;` | 오래된 READY·CONFIRMING이 있으면 배포 직후 첫 배치(5분 안)가 한꺼번에 처리함 → 미리 개수를 알아 둔다 |
@@ -52,6 +53,7 @@
 
 **방법 (둘 중 하나)**
 - A. `main`에서 합친 커밋을 `git revert -m 1 <merge커밋>` → push → Actions가 예전 코드로 다시 배포
+- DB까지 되돌려야 할 때(데이터가 망가진 경우만): `docker exec -i secondhand-mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot --default-character-set=utf8mb4 secondhandmarket' < ~/backup_before_group1_XXXX.sql` — 백업 이후에 생긴 주문/결제가 사라지므로 최후 수단
 - B. 급할 때: 보관한 직전 JAR(`~/backup_prev.jar`)를 `prebuilt/`에 되돌리고 `docker compose up --build -d backend` → 이후 A로 main도 맞춰 둔다
 
 ## 5. 그룹 2와 함께 할 것
