@@ -799,3 +799,38 @@
 - 확정 시각이 배치 cron(`0 0 3 * * *`) 직후인 2건에만 정산 내역이 없다 → 버그 흔적이 운영 데이터에서 확인됐다(판매자 seller 1).
 - 보정은 **배포 후**에 한다: 보정 INSERT는 `point_history.order_id`(이번 배포에서 생기는 컬럼)를 채워 유니크 제약으로 이중 보정을 막기 때문이다. 순서는 배포 → 컬럼·유니크 제약 확인 → `docs/sql/1-18_point_backfill.sql` STEP 4로 주문 17·19 보정(사용자 결정).
 - 문서 수정: `DEPLOY_CHECKLIST.md`의 MySQL 컨테이너 이름을 서버 기준(`secondhand-mysql`)으로 바꾸고, 백업 명령에 `MYSQL_PWD`, `utf8mb4`, 완료 확인을 추가했다. 롤백 절에 DB 복구 명령을 추가했다(최후 수단).
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+# [그룹 1 운영 배포] 2026-12-21 ~ 22
+
+## 배포
+- 직전 운영 JAR(2026-08-22 빌드)를 `~/backup_prev.jar`로 보관했다(롤백 방법 B).
+- `feat/claude-code-work`를 `main`에 `--no-ff`로 합치고 push → GitHub Actions 배포
+- 기동: `Started SecondHandMarketApplication in 127.093 seconds`, ERROR·Exception 없음
+
+## 스키마 (`ddl-auto: update`가 자동 적용 — 수동 DDL 불필요했음)
+
+| 대상 | 결과 |
+|---|---|
+| `orders.cancel_idempotency_key` | VARCHAR(64), NULL 허용 |
+| `point_history.order_id` | BIGINT, NULL 허용, 인덱스 |
+| 유니크 `uk_point_history_order_type (order_id, type)` | 생성됨 (`Non_unique = 0`) |
+
+## 스모크 테스트 (운영)
+- 테스트 결제(운영 주문 20): `[토스 승인] 응답 200 - status: DONE` → `[결제 완료]`
+- 같은 주문 환불: `[토스 취소] 응답 200 - status: CANCELED` → `[환불 완료]`
+- 30분간 ERROR·WARN 없음
+- 남은 확인: 비로그인 조회수(X-Real-IP), 자동 확정 배치 첫 실행(다음 날 03:00)
+
+## 자동 확정 포인트 누락 보정 (1-18, 운영 DB)
+- 대상: 2026-08-23·08-31 새벽 3시 자동 확정 배치로 CONFIRMED가 됐지만 판매 정산 내역이 없던 주문 17·19(판매자 1)
+- 방법: 주문마다 한 트랜잭션에서 판매자 행 `FOR UPDATE` → `point_history`에 **order_id를 채워** INSERT(유니크 제약이 이중 보정을 막음) → `users.point` 증가. description은 `판매 정산(보정) - 상품명`
+
+| 확인 | 보정 전 | 보정 후 |
+|---|---|---|
+| 판매자 1 포인트 | 96,820 | **126,040** (+120 +29,100) |
+| 주문 17 정산 | 없음 | EARN 120, balance_after 96,940 |
+| 주문 19 정산 | 없음 | EARN 29,100, balance_after 126,040 |
+
+- 버그를 코드에서 찾고 → 운영 데이터에서 실제 피해 2건을 확인하고 → 이중 실행에도 안전한 방식으로 보정까지 마쳤다.
