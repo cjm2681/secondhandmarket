@@ -14,6 +14,7 @@ import com.secondHand.SecondHandMarket.domain.user.entity.User;
 import com.secondHand.SecondHandMarket.domain.user.entity.UserStatus;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
+import com.secondHand.SecondHandMarket.global.jwt.RefreshTokenRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.data.domain.Page;
 import org.springframework.data.domain.PageRequest;
@@ -34,6 +35,7 @@ public class AdminService {
     private final BoardRepository boardRepository;
     private final CommentRepository commentRepository;
     private final OrderStatusUpdater orderStatusUpdater;
+    private final RefreshTokenRepository refreshTokenRepository;
 
     // 전체 회원 목록 조회
     public Page<AdminUserResponse> getUsers(String keyword, int page) {
@@ -64,6 +66,11 @@ public class AdminService {
         // User 엔티티의 ban(), activate() 메서드가 상태 변경 → Dirty Checking으로 자동 UPDATE
         if (user.getStatus() == UserStatus.ACTIVE) {
             user.ban();
+            // [2-A] 정지 즉시 Refresh Token 삭제 (2-5)
+            //   이전에는 정지돼도 Refresh Token으로 7일 동안 계속 Access Token을 재발급받을 수 있었음
+            //   → 삭제하면 다음 재발급(최대 15분 뒤 Access Token 만료 시점)부터 막힘
+            //   알려진 제한: 이미 발급된 Access Token은 만료(최대 15분)까지는 유효 (매 요청 DB 조회를 하지 않으므로)
+            refreshTokenRepository.delete(userId);
         } else {
             user.activate();
         }

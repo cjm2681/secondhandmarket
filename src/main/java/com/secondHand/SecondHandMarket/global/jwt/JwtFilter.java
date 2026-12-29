@@ -1,5 +1,9 @@
 package com.secondHand.SecondHandMarket.global.jwt;
 
+import com.secondHand.SecondHandMarket.global.exception.CustomException;
+import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
+import com.secondHand.SecondHandMarket.global.response.ErrorResponseWriter;
+import io.jsonwebtoken.Claims;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -24,6 +28,7 @@ import java.util.List;
 public class JwtFilter extends OncePerRequestFilter {  // 요청당 한 번만 실행
 
     private final JwtProvider jwtProvider;
+    private final ErrorResponseWriter errorResponseWriter;
 
     @Override
     protected void doFilterInternal(HttpServletRequest request,
@@ -32,38 +37,42 @@ public class JwtFilter extends OncePerRequestFilter {  // 요청당 한 번만 �
 
         String token = resolveToken(request);
 
-        // 토큰 있고 유효할 때만 인증 처리
-        // 토큰 없는 요청 → SecurityContext에 인증 정보 미설정 → 익명 사용자로 처리
+        // 토큰이 없는 요청 → SecurityContext에 인증 정보 미설정 → 익명 사용자로 처리
         // 이후 SecurityConfig의 authorizeHttpRequests에서 접근 허용/차단 판단
+        //   (보호된 API면 authenticationEntryPoint가 403 LOGIN_REQUIRED JSON으로 응답)
         if (token != null) {
             try {
-                if (jwtProvider.validateToken(token)) {
-                    Long userId = jwtProvider.getUserId(token);
-                    String role = jwtProvider.getRole(token);
+                // Access Token만 인증에 사용 (2-1)
+                //   Refresh Token(type=refresh)이 오면 INVALID_TOKEN → 401
+                //   이전에는 서명만 확인해서 Refresh Token으로도 인증됐고 권한이 "ROLE_null"이 됐음
+                Claims claims = jwtProvider.parseClaims(token, JwtProvider.TokenType.ACCESS);
+                Long userId = jwtProvider.getUserId(claims);
+                String role = jwtProvider.getRole(claims);
 
-                    // Spring Security가 인식하는 Authentication 객체 생성
-                    // UsernamePasswordAuthenticationToken: Spring Security 인증 객체
-                    // principal = userId → 컨트롤러에서 @AuthenticationPrincipal Long userId 로 꺼냄
-                    // credentials = null → 이미 JWT로 인증했으므로 비밀번호 불필요
-                    // authorities = ROLE_USER 또는 ROLE_ADMIN → @PreAuthorize, hasRole() 등에서 사용
-                    UsernamePasswordAuthenticationToken authentication =
-                            new UsernamePasswordAuthenticationToken(
-                                    userId,         // principal: 주인 식별자
-                                    null,            // credentials: 비밀번호 (JWT는 불필요)
-                                    List.of(new SimpleGrantedAuthority("ROLE_" + role))     // authorities: 권한 목록
-                            );
+                // Spring Security가 인식하는 Authentication 객체 생성
+                // principal = userId → 컨트롤러에서 @AuthenticationPrincipal Long userId 로 꺼냄
+                // credentials = null → 이미 JWT로 인증했으므로 비밀번호 불필요
+                // authorities = ROLE_USER 또는 ROLE_ADMIN → hasRole() 등에서 사용
+                UsernamePasswordAuthenticationToken authentication =
+                        new UsernamePasswordAuthenticationToken(
+                                userId,
+                                null,
+                                List.of(new SimpleGrantedAuthority("ROLE_" + role))
+                        );
 
-                    // SecurityContext에 저장 → 이후 컨트롤러까지 인증 정보 전달
-                    // SecurityContextHolder: ThreadLocal 기반으로 현재 요청의 인증 정보 보관
-                    // 요청 처리가 끝나면 자동으로 초기화 (SecurityContextPersistenceFilter가 처리)
-                    // 같은 요청 내 어디서든 SecurityContextHolder.getContext().getAuthentication()으로 접근 가능
-                    SecurityContextHolder.getContext().setAuthentication(authentication);
-                }
+                // SecurityContext에 저장 → 이후 컨트롤러까지 인증 정보 전달 (ThreadLocal, 요청이 끝나면 초기화)
+                SecurityContextHolder.getContext().setAuthentication(authentication);
+
+            } catch (CustomException e) {
+                // 토큰이 있는데 쓸 수 없음 → 401 + ErrorCode JSON (2-2)
+                //   만료 → EXPIRED_TOKEN, 위조/형식 오류/Refresh Token → INVALID_TOKEN
+                //   이전에는 어떤 경우든 "토큰이 만료되었습니다"를 보냈고 ApiResponse 형식도 아니었음
+                // 401 상태는 유지: 프론트(axios)가 401일 때 Refresh Token으로 재발급을 시도하는 흐름
+                errorResponseWriter.write(response, e.getErrorCode());
+                return;
             } catch (Exception e) {
-                // 토큰 만료/유효하지 않음 → 401 직접 반환
-                response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-                response.setContentType("application/json;charset=UTF-8");
-                response.getWriter().write("{\"message\":\"토큰이 만료되었습니다\"}");
+                // 예상치 못한 파싱 오류(subject가 숫자가 아님 등)도 위조 토큰으로 처리
+                errorResponseWriter.write(response, ErrorCode.INVALID_TOKEN);
                 return;
             }
         }
@@ -71,9 +80,7 @@ public class JwtFilter extends OncePerRequestFilter {  // 요청당 한 번만 �
         filterChain.doFilter(request, response);
     }
 
-    // Header에서 "Bearer {token}" 파싱
-    // Authorization 헤더에서 토큰 추출
-    // 형식: "Bearer {token}"
+    // Authorization 헤더에서 "Bearer {token}" 파싱
     // "Bearer " (7글자) 이후의 토큰 문자열만 반환
     // StringUtils.hasText(): null + 빈 문자열 + 공백 문자열 모두 걸러냄
     private String resolveToken(HttpServletRequest request) {

@@ -1,6 +1,6 @@
 # 수정 예정 사항 (BEFORE_CHANGE)
 
-> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 10회 반영)
+> 최초 작성: 2026-12-17 / 개정: 2026-12-17 (Claude Code ↔ Claude Desktop 크로스체크 10회 반영 / 그룹 2 개정11: 2026-12-22, 개정12: 2026-12-29)
 > 범위: 백엔드 전체 (프론트엔드는 이후 별도 진행 — 맨 아래 "프론트 후속 작업" 참고)
 > 진행 방식: 그룹 1 → 2 → 3 → 4 순서로 수정하고, 그룹마다 테스트를 실행한 뒤 결과를 보고한다.
 > 결정 사항: PAID 주문 취소 시 **토스 결제취소 API를 호출해 실제로 환불**한다.
@@ -407,6 +407,92 @@
 
 ## 그룹 2. 인증 · 채팅 보안
 
+#### [개정11] 그룹 2 재점검 (2026-12-22, 그룹 1 운영 배포 후 코드 재확인)
+
+**프론트 제약 (코드 확인 — 설계를 이에 맞춤)**
+- `api/axios.js`
+  - 응답이 **401일 때만** `Refresh-Token` 헤더로 `/api/auth/reissue`를 호출하고 원래 요청을 재시도한다. 403은 아무 처리도 하지 않는다.
+  - `/api/auth/login`과 `/api/auth/reissue`는 재시도 대상에서 제외한다.
+- 재발급 응답에서 **accessToken만 저장**한다(refreshToken은 무시).
+  - → **Refresh Token 회전(rotation)은 하지 않는다.** 새 RT를 발급하면 프론트가 저장하지 않아 다음 재발급에서 불일치가 나고, 전원 로그아웃된다.
+- `pages/ChatPage.jsx`: STOMP `connectHeaders`를 Client를 만들 때 한 번 읽고, `reconnectDelay: 5000`으로 같은 토큰으로 재연결한다.
+  - 액세스 토큰(15분)이 만료되면 재연결이 계속 실패한다(지금도 그렇다). 백엔드로는 고칠 수 없으므로 **프론트 후속 작업**이다(`beforeConnect`에서 최신 토큰을 읽거나 재발급).
+
+**새로 찾은 문제**
+- **N1 로그인 계정 열거** 🟠
+  - 없는 이메일이면 `USER_NOT_FOUND`, 틀린 비밀번호면 `INVALID_PASSWORD`로 메시지가 달라 가입 여부가 드러난다.
+  - 또 **비밀번호 검사 전에** BANNED 여부를 알려준다(비밀번호를 몰라도 정지 계정인지 알 수 있음).
+  - → 순서를 "조회 → 비밀번호 → 정지"로 바꾸고, 없는 이메일과 틀린 비밀번호는 같은 `LOGIN_FAILED`(401)로 응답한다.
+- **N2 비밀번호 재설정 요청의 계정 존재 노출** 🟡
+  - 없는 이메일이면 `USER_NOT_FOUND`를 반환한다.
+  - → 같은 성공 응답을 주고 메일만 보내지 않는다(UX와 트레이드오프 — 확인 필요).
+- **N3 인증 실패·권한 없음 응답에 본문이 없음** 🟡
+  - 토큰 없이 보호된 API를 호출하면 Spring 기본 403(본문 없음), 관리자 API에 일반 사용자가 접근해도 403(본문 없음)이다.
+  - → JSON `ApiResponse` + `code`(`LOGIN_REQUIRED`, `ACCESS_DENIED`)로 응답한다. 상태코드는 **403 유지**를 제안한다. 401로 바꾸면 프론트가 비로그인 사용자도 재발급·로그인 페이지로 보낼 수 있다(확인 필요).
+- **N4 토큰 없는 로그아웃** 🟡: `refreshTokenRepository.delete(null)` → `RT:null` 삭제 시도 → userId가 null이면 아무것도 하지 않는다.
+- **N5 WebSocket 허용 출처 `*`** 🟡: CORS 허용 출처 목록과 맞춘다(토큰을 헤더로 보내므로 위험은 낮지만 일관성을 위해). 목록은 한 곳(상수)에서 공유한다.
+- **N6 STOMP 예외 처리기 없음 + 메시지 길이 제한 없음** 🟡
+  - `@MessageMapping`에서 난 `CustomException`(참여자가 아님 등)이 Spring ERROR 로그로 쌓인다 → `@MessageExceptionHandler`로 warn만 남긴다.
+  - 메시지는 1,000자로 제한한다.
+- **N7 정지 후 Access Token 잔존 (알려진 제한)**: 정지해도 이미 발급된 Access Token은 최대 15분 동안 유효하다. 매 요청마다 DB나 Redis를 조회하지 않는 한 남는 문제라 기록만 한다(RT 삭제 + 재발급 거부로 15분 뒤 차단).
+
+**구현 단계 (그룹 1처럼 단계마다 테스트 → E2E → 커밋)**
+
+| 단계 | 항목 | 비고 |
+|---|---|---|
+| 2-A 토큰·로그인 | 2-1, 2-2, N3, 2-5, N1, 2-12, N4 | 가장 위험 — 전 사용자 로그인에 영향 |
+| 2-B 이메일·비밀번호 | 2-6, N2, 비밀번호 재설정·변경 시 RT 삭제, 이메일 중복 체크 이동 | |
+| 2-C 채팅 | 2-3, 2-4, N5, N6 | |
+| 2-D 나머지 API | 2-7, 2-8, 2-9, 2-10, 2-11, 2-14 | |
+
+**세부 결정 (제안 — Desktop 확인 대상 표시 ❓)**
+- 2-1 토큰 type 호환 규칙
+  - `type`이 있으면 그 값을 따른다.
+  - 없으면 `role`이 있을 때 access, 없을 때 refresh로 본다.
+  - 배포 전 Access는 최대 15분이면 만료되고, 기존 Refresh는 Redis 값과 비교하므로 계속 쓸 수 있다.
+  - ❓ 호환 코드는 **그룹 2 배포일 + 7일 이후의 배포**에서 제거한다(코드 TODO와 DEPLOY_CHECKLIST에 날짜 기록).
+- 2-12 ❓ 로그인 실패: `email + IP`당 **10회** 실패하면 **15분** 차단(429 `LOGIN_ATTEMPTS_EXCEEDED`). 성공하면 초기화한다.
+- 2-6 ❓ 인증·재설정 코드: **5회** 실패하면 폐기(429 `VERIFICATION_ATTEMPTS_EXCEEDED`). 재발송 쿨다운 **60초**(429 `EMAIL_SEND_TOO_FREQUENT`).
+- N3 ❓ 미인증 응답은 403 유지 + JSON(`LOGIN_REQUIRED`). 401로 바꾸지 않는다.
+- N2 ❓ 재설정 요청 시 계정 존재를 숨긴다.
+
+#### [개정12] Desktop 검토 + 사용자 결정 반영 (2026-12-29) — 그룹 2 확정안
+
+**범위 결정 (사용자)**
+- **제외**: 2-14(관리자 기본 비밀번호), JWT **시크릿·키 관리**(시크릿 교체, `applicationDev.yaml`의 하드코딩 시크릿, RT를 localStorage에 저장하는 방식)
+  - 이유: 공부용 서버이므로. 알려진 제한으로만 기록한다.
+- **유지**: 2-1(토큰 `type` 클레임 — Refresh Token을 Access Token처럼 쓰는 구멍)은 실제 취약점이라 계획대로 고친다.
+
+**확인 항목 결론**
+- ① 토큰이 없는 경우(미인증)는 403 + JSON `LOGIN_REQUIRED`, 권한이 없는 경우는 403 + JSON `ACCESS_DENIED`. **만료·위조·refresh 타입 토큰은 401 유지**(프론트 재발급 흐름).
+- ② 비밀번호 재설정 요청은 계정 존재를 숨긴다(없는 이메일도 같은 성공 응답, 메일은 보내지 않음).
+  - **한계(기록)**: 회원가입 인증메일 요청(`/api/auth/email`)이 이미 가입된 이메일이면 `DUPLICATE_EMAIL`을 주므로, 가입 여부는 그쪽으로 알 수 있다. 가입 UX에 필요해서 유지하고, 대신 아래 발송 제한으로 대량 조회를 막는다.
+- **N1 보완 — 응답 시간 차이 제거**: 없는 이메일이어도 **더미 BCrypt 해시로 `matches()`를 한 번 실행**한다. BCrypt는 수십~100ms가 걸려서, 없는 이메일일 때만 검사를 건너뛰면 응답 속도로 가입 여부가 드러난다.
+- ③ 횟수 제한 (승인 + 보완)
+  - 키의 이메일은 **trim + 소문자로 정규화**한다(`A@b.com `과 `a@b.com`을 같은 카운터로).
+  - 로그인
+    - `이메일+IP` 10회 실패 → 15분 차단
+    - **IP 단독 50회/15분 상한** 추가(여러 이메일로 돌아가며 대입하는 것을 막음)
+    - 429 `LOGIN_ATTEMPTS_EXCEEDED`, 성공하면 `이메일+IP` 카운터 초기화
+  - 인증·재설정 코드
+    - 5회 실패하면 폐기(429 `VERIFICATION_ATTEMPTS_EXCEEDED`)
+    - 재설정은 새 비밀번호를 저장할 때 코드를 확인하는 한 단계뿐이라 **그 확인에 같은 카운터**를 쓴다.
+  - 메일 발송
+    - 재발송 쿨다운 60초
+    - **일일 상한: 이메일당 10통, IP당 30통**(429 `EMAIL_SEND_TOO_FREQUENT`/`EMAIL_DAILY_LIMIT_EXCEEDED`)
+    - 인증메일과 재설정 메일 모두 적용 — 중복 체크 API를 통한 가입 여부 대량 조회와 메일 폭탄을 함께 막는다.
+  - **알려진 제한**: 학교·회사처럼 여러 명이 같은 공인 IP를 쓰면 IP 상한(로그인 50회, 메일 30통)에 함께 걸릴 수 있다.
+- ④ 토큰 `type` 호환 승인. `JwtFilter`에 refresh 토큰이 오면 401 `INVALID_TOKEN`. **호환 코드 제거 날짜는 그룹 2 배포 후 DEPLOY_CHECKLIST에 달력 날짜로 기록**한다(배포일 + 7일).
+- ⑤ 추가 항목 (2-D)
+  - ~~운영 Swagger 비활성화~~ → **제외 (사용자 결정 2026-12-29: Swagger는 그대로 둔다)**. 공부용 서버이고 API 문서를 계속 볼 수 있어야 하기 때문이다. 알려진 제한: 운영에서도 `/swagger-ui.html`, `/v3/api-docs`로 엔드포인트 목록이 공개된다(인증이 필요한 API는 여전히 토큰을 요구한다).
+  - **H2 콘솔 운영 노출 확인**: 운영 설정 `spring.h2.console.enabled: false`인지 서버에서 확인한다(배포 점검 목록). `/h2-console/**` permitAll은 콘솔이 꺼져 있으면 404라서 그대로 둔다.
+  - **CORS 운영 출처 정리**: 허용 출처를 한 곳의 상수로 모아 `SecurityConfig` CORS와 WebSocket(N5)이 함께 쓴다. 남아 있는 `WebMvcConfig.addCorsMappings` 중복도 이때 제거한다(그룹 3 항목을 당겨옴).
+  - **알려진 제한 기록**: Refresh Token을 localStorage에 저장(XSS 시 탈취 가능), 정지 후 Access Token 최대 15분 유효(N7).
+- **그룹 2 배포 스모크 테스트 추가**
+  - **배포 전에 로그인해 둔 세션이 15분 뒤 자동 재발급되는지**(type 없는 기존 토큰 호환)
+  - 채팅 연결과 송수신
+  - 로그인 11회 실패 → 429
+
 ### 2-1. Refresh Token을 Access Token처럼 사용 가능 🔴 [개정]
 - **문제**: `JwtFilter`는 서명만 확인하고, role 클레임이 없는 Refresh Token도 인증 처리한다(`ROLE_null`).
 - **시나리오**: 7일짜리 Refresh Token을 `Authorization: Bearer`에 넣으면 15분 만료 정책을 우회한다.
@@ -458,7 +544,7 @@
 - 없는 경로 → 404.
 - 그 외 예상치 못한 예외 → 로그를 남기고 500으로 응답한다.
 
-### 2-14. [개정10·신규] 어드민 기본 계정 비밀번호 공개 🔴
+### 2-14. [개정10·신규] 어드민 기본 계정 비밀번호 공개 🔴 — **[개정12] 이번 범위에서 제외**(공부용 서버, 사용자 결정)
 - **문제**: `src/main/resources/data.sql`에 관리자 계정(`admin@market.com`)의 비밀번호가 주석으로 공개되어 있다. 이 계정은 출금 승인까지 할 수 있다.
 - **수정**: 배포 서버에 이 계정이 있으면 비밀번호를 바꾸고, 저장소의 주석과 평문 비밀번호 흔적을 지운다. dev 시딩용 해시도 개발 전용임을 명시한다. (git 기록에는 남아 있으므로 비밀번호 변경이 핵심)
 
@@ -583,9 +669,12 @@
 - 새 에러코드 메시지(`ORDER_INVALID_STATUS`, `PRODUCT_HAS_ACTIVE_ORDER`, 인증 시도 초과, 재발송 쿨다운, 로그인 잠금)를 처리한다.
 - 2-11을 수정한 뒤 댓글 삭제 버튼 표시가 맞는지 확인한다.
 - [개정3] `PaymentSuccessPage.jsx`의 catch는 지금 어떤 에러든 `/payment/pending`(처리 중)으로 보낸다(36~38번 줄 확인함). 2-13의 `code`/상태코드로 구분해서, 확실한 실패는 실패 페이지로, `PAYMENT_IN_PROGRESS`만 pending 페이지로 보낸다.
+- [개정11] **채팅 STOMP 재연결 시 최신 토큰 사용**: `ChatPage.jsx`가 처음 만든 토큰으로만 재연결해서, 액세스 토큰(15분)이 만료되면 채팅 재연결이 계속 실패한다 → `beforeConnect`에서 localStorage의 최신 토큰을 읽고, 필요하면 재발급한다.
+- [개정11] 새 에러코드(`LOGIN_FAILED`, `LOGIN_ATTEMPTS_EXCEEDED`, `VERIFICATION_ATTEMPTS_EXCEEDED`, `EMAIL_SEND_TOO_FREQUENT`, `LOGIN_REQUIRED`, `ACCESS_DENIED`) 메시지 표시를 확인한다(대부분 `message`를 그대로 보여주면 된다).
 - [2026-12-19] **본인 결제 이어하기**: 상품이 RESERVED면 구매 버튼이 숨겨져, 결제 도중 탭을 닫은 구매자가 30분 동안 다시 결제할 수 없다(백엔드는 본인 READY가 있으면 재시도를 허용함). 상품 상세 응답에 "내 진행 중 주문이 있는지"(예: `myReadyOrderId`)를 추가하고, 본인에게는 "결제 이어하기" 버튼을 보여준다. → 백엔드 응답 필드 추가가 필요하므로 프론트 작업 때 함께 진행한다.
 - [2026-12-19] 주문 내역 화면에 **주문번호가 표시되지 않는다**. 백엔드 응답(`OrderResponse`)에는 이미 `orderId`와 `tossOrderId`가 있고, 프론트(`MyOrdersPage.jsx`)는 `order.orderId`를 key와 버튼 동작에만 쓴다 → 카드에 주문번호(`tossOrderId` 권장, 고객 문의 시 토스 결제 내역과 맞춰 볼 수 있음)를 표시한다.
 - [개정3] 주문 취소가 CANCELLING을 거치므로, 취소 버튼을 누른 뒤 "환불 처리 중" 안내를 보여주고 버튼을 비활성화한다(`MyOrdersPage.jsx`).
+- [2026-12-29 2-A E2E 중 발견] **토큰 디코딩 예외로 흰 화면**: `Navbar.jsx`(16~20번 줄), `BoardDetailPage`, `ChatPage`, `ProductDetailPage`가 `JSON.parse(atob(token.split('.')[1]))`를 try/catch 없이 렌더링 중에 실행한다. localStorage의 accessToken이 JWT 형식이 아니면 예외가 나서 앱 전체가 흰 화면이 되고, axios 재발급까지 가지 못한다(정상 만료 토큰은 형식이 유지돼 문제없음). → 안전한 디코딩 공통 함수(예: `utils/token.js`의 `getTokenPayload()`, 실패하면 null + 토큰 삭제)로 모은다.
 - `ProductDetailPage.jsx`에 남아 있는 레거시 `createOrder` import와 `api/order.js`의 `createOrder`를 제거한다.
 
 **범례**: 🔴 즉시 수정 필요(돈/보안) · 🟠 장애 가능 · 🟡 정리/개선

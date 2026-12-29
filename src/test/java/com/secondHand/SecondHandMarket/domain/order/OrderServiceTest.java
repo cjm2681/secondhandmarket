@@ -1,7 +1,5 @@
 package com.secondHand.SecondHandMarket.domain.order;
 
-import com.secondHand.SecondHandMarket.domain.auth.service.AuthService;
-import com.secondHand.SecondHandMarket.domain.auth.dto.LoginRequest;
 import com.secondHand.SecondHandMarket.domain.order.dto.OrderCreateRequest;
 import com.secondHand.SecondHandMarket.domain.product.entity.Product;
 import com.secondHand.SecondHandMarket.domain.product.entity.ProductStatus;
@@ -13,7 +11,6 @@ import com.secondHand.SecondHandMarket.domain.order.repository.PaymentRepository
 import com.secondHand.SecondHandMarket.domain.order.service.OrderService;
 import com.secondHand.SecondHandMarket.domain.product.repository.ProductRepository;
 import com.secondHand.SecondHandMarket.domain.user.Repository.UserRepository;
-import com.secondHand.SecondHandMarket.domain.user.entity.UserStatus;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -40,8 +37,6 @@ class OrderServiceTest {
     PaymentRepository paymentRepository;
     @InjectMocks
     OrderService orderService;
-    @InjectMocks
-    AuthService authService;
 
     // [1-B] 금액 위변조 검증은 OrderStatusUpdater.startConfirming()으로 옮겨짐
     //   → OrderStatusUpdaterTest.금액_위변조_시_예외_발생() 참고
@@ -97,28 +92,5 @@ class OrderServiceTest {
                 .hasMessage("이미 판매된 상품입니다");
     }
 
-
-    @Test
-    void 정지된_유저는_로그인_불가() {
-        // given
-        User bannedUser = User.builder()
-                .id(1L)
-                .email("banned@test.com")
-                .password("encodedPassword")
-                .nickname("정지유저")
-                .status(UserStatus.BANNED)  // 정지 상태
-                .build();
-
-        LoginRequest request = new LoginRequest("banned@test.com", "password");
-
-        when(userRepository.findByEmail(any()))
-                .thenReturn(Optional.of(bannedUser));
-
-        // when + then
-        assertThatThrownBy(() ->
-                authService.login(request))
-                .isInstanceOf(CustomException.class)
-                .hasMessage("정지된 계정입니다");
-    }
-
+    // [2-A] '정지된_유저는_로그인_불가' 테스트는 AuthServiceTest로 옮김 (로그인 규칙이 바뀌어 함께 검증)
 }

@@ -834,3 +834,69 @@
 | 주문 19 정산 | 없음 | EARN 29,100, balance_after 126,040 |
 
 - 버그를 코드에서 찾고 → 운영 데이터에서 실제 피해 2건을 확인하고 → 이중 실행에도 안전한 방식으로 보정까지 마쳤다.
+
+ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ
+
+# [그룹 2-A] 2026-12-29 — 토큰 type·로그인 열거 방지·로그인 시도 제한·정지 시 재발급 차단
+
+계획: `docs/BEFORE_CHANGE.md` 개정11·개정12 (Desktop 검토 반영). 범위 제외: 2-14(관리자 비밀번호), JWT 시크릿/키 관리.
+
+## 1. 토큰 `type` 클레임 (2-1) — `JwtProvider`
+- **수정**: Access Token에 `type=access`, Refresh Token에 `type=refresh`를 넣는다. `parseClaims(token, 기대타입)`이 타입이 다르면 `INVALID_TOKEN`을 던진다. `JwtFilter`·`StompAuthInterceptor`는 ACCESS만, `AuthService.reissue`는 REFRESH만 받는다. 기존 `validateToken`/`getUserId(String)`/`getRole(String)`(토큰을 매번 다시 파싱)은 `Claims`를 한 번만 파싱해 쓰는 방식으로 바꿨다.
+- **이유**: 둘 다 같은 키로 서명되고 구분 정보가 없어서, 7일짜리 Refresh Token을 `Authorization: Bearer`로 보내도 인증됐다(role이 없어 `ROLE_null` 권한으로). 반대로 Access Token으로 재발급을 시도하는 것도 막을 수 없었다.
+- **호환**: 배포 전에 발급된 토큰은 type이 없다 → role이 있으면 access, 없으면 refresh로 본다. 이 덕분에 배포 직후에도 로그인한 사용자가 튕기지 않는다. 이 코드에는 `TODO(제거 예정)`을 달았고, 제거 날짜는 그룹 2 배포 때 DEPLOY_CHECKLIST에 달력 날짜로 적는다(배포일 + 7일 이후 배포).
+- 알 수 없는 type 값(예: `"admin"`)은 위조로 본다.
+
+## 2. JwtFilter 응답 (2-2) — `JwtFilter`, `ErrorResponseWriter`(신규)
+- **수정**: 만료면 401 `EXPIRED_TOKEN`, 위조·형식 오류·refresh 타입이면 401 `INVALID_TOKEN`. 둘 다 `ApiResponse.fail(code)` JSON으로 응답한다. 필터·Security 핸들러에서 같은 형식으로 쓰도록 `ErrorResponseWriter`를 만들었다.
+- **이유**: 예전에는 어떤 실패든 "토큰이 만료되었습니다"였다. **401은 유지**했다(프론트 axios가 401일 때만 재발급하므로).
+
+## 3. 미인증·권한 없음 JSON (N3) — `SecurityConfig`
+- **수정**: 토큰 없이 보호된 API를 호출하면 403 `LOGIN_REQUIRED`, 일반 회원이 관리자 API를 호출하면 403 `ACCESS_DENIED`를 반환한다(JSON).
+- **이유**: 예전에는 Spring 기본 403에 본문이 없어서 프론트가 이유를 구분할 수 없었다. 403을 유지한 이유: 401로 바꾸면 axios가 RT 없이 재발급을 시도하거나 비로그인 사용자를 로그인 화면으로 보낼 수 있다(Desktop 결정 ①).
+
+## 4. 로그인 계정 열거 방지 (N1) — `AuthService.login`
+- **수정**:
+  - 없는 이메일과 틀린 비밀번호는 같은 401 `LOGIN_FAILED`("이메일 또는 비밀번호가 올바르지 않습니다")로 응답한다.
+  - 없는 이메일이어도 **더미 BCrypt 해시**로 `matches()`를 돌려 응답 시간 차이를 없앤다.
+  - 정지 여부(`BANNED_USER`)는 비밀번호가 맞았을 때만 알려준다.
+- **이유**: 예전에는 `USER_NOT_FOUND`/`INVALID_PASSWORD` 메시지가 달라 가입 여부가 드러났다. BCrypt 비교를 건너뛰는 경로는 응답이 빨라 시간으로도 구분됐다. 비밀번호 검사 전에 정지 여부도 노출했다.
+
+## 5. 로그인 시도 제한 (2-12) — `LoginAttemptLimiter`(신규)
+- **수정**: Redis 카운터를 둔다.
+  - `LF:E:{정규화 이메일}:{IP}`가 10회 실패하면 429 `LOGIN_ATTEMPTS_EXCEEDED`.
+  - `LF:IP:{IP}`가 50회 실패하면 같은 429. 이메일을 바꿔 가며 대입하는 것을 막는다.
+  - 창은 15분(첫 실패 시 TTL). 성공하면 이메일+IP 카운터만 초기화한다.
+  - 이메일은 trim + 소문자로 정규화한다(대소문자로 우회 불가). IP는 `ClientIpResolver`(X-Real-IP)로 얻는다.
+  - 상한에 걸리면 DB 조회·비밀번호 비교를 하지 않는다.
+- **알려진 제한**: 같은 공인 IP(학교·회사)를 쓰는 사용자들은 IP 상한을 공유한다.
+
+## 6. 정지 시 재발급 차단 (2-5) — `AdminService.toggleBan`, `AuthService.reissue`
+- **수정**: 정지하면 즉시 `RT:{userId}`를 삭제한다. 재발급할 때 회원이 BANNED면 RT를 삭제하고 `BANNED_USER`를 반환한다.
+- **이유**: 예전에는 정지돼도 Refresh Token으로 7일 동안 Access Token을 다시 받을 수 있었다.
+- **알려진 제한(N7)**: 이미 발급된 Access Token은 만료(최대 15분)까지 유효하다. 요청마다 DB를 조회하지 않는 구조라서다.
+- Refresh Token 회전은 하지 않는다. 프론트가 재발급 응답에서 accessToken만 저장하므로, 회전하면 다음 재발급에서 불일치가 나 전원이 로그아웃된다.
+
+## 7. 토큰 없는 로그아웃 (N4) — `AuthService.logout`
+- userId가 null이면 아무것도 하지 않는다. 예전에는 `RT:null` 키를 삭제하려 했다.
+
+## 테스트
+- 단위(신규):
+  - `JwtProviderTest`(8): type, 교차 사용 거부, 호환 규칙, 알 수 없는 type, 만료/위조 구분, 다른 키
+  - `JwtFilterTest`(5): access 인증, refresh 401 + 체인 중단, 만료/위조 code, 호환, 토큰 없음
+  - `AuthServiceTest`(9): 같은 LOGIN_FAILED, 더미 해시 비교, 정지 노출 순서, 429 시 조회 안 함, 성공 시 초기화·type 토큰, access로 재발급 불가, 정지 회원 재발급 거부 + RT 삭제, 배포 전 RT 재발급(회전 없음), null 로그아웃
+- 통합(신규) `AuthSecurityIntegrationTest`(실제 필터 체인 + Redis, 6):
+  - 미인증 403 LOGIN_REQUIRED, USER가 관리자 API 호출 시 403 ACCESS_DENIED
+  - refresh Bearer 401 INVALID_TOKEN, 만료 401 EXPIRED_TOKEN, 배포 전 access 통과
+  - 10회 실패 후 11번째 429 + 대소문자 다른 이메일도 차단
+- `OrderServiceTest`의 정지 회원 로그인 테스트는 `AuthServiceTest`로 옮겼다(시그니처 변경).
+- 테스트를 고치며 발견한 점: 위조 토큰을 `토큰 + "x"`로 만들면 Base64url 디코더가 남는 비트를 버려 **서명이 그대로 통과**했다. 그래서 서명 첫 글자를 바꾸는 `tamper()`로 바꿨다(테스트 입력 문제이고 코드 버그는 아니다).
+- 전체 테스트: 136개 통과(실패 0, 그룹 1 통합 테스트 포함)
+
+## E2E (로컬, 사용자 확인 2026-12-29)
+- 로그인 정상. 틀린 비밀번호와 없는 이메일에 같은 메시지가 나온다.
+- 재발급: accessToken의 서명 한 글자를 바꾼 뒤 → 401 `INVALID_TOKEN` → `/api/auth/reissue` 200 → 원래 요청 재시도 200. 화면 정상.
+- 정지된 계정: 재발급에 실패하고 로그아웃된다.
+- 관리자 페이지 정상
+- 로그인 11회 실패 → 429는 통합 테스트로만 확인했다(E2E 생략).
+- 발견(프론트, 2-A와 무관한 기존 문제): accessToken을 JWT 형식이 아닌 값으로 바꾸면 `Navbar`의 토큰 디코딩 예외로 흰 화면이 된다 → BEFORE_CHANGE "프론트 후속 작업"에 기록했다.

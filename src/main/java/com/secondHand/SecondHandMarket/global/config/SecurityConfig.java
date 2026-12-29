@@ -1,6 +1,8 @@
 package com.secondHand.SecondHandMarket.global.config;
 
+import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
 import com.secondHand.SecondHandMarket.global.jwt.JwtFilter;
+import com.secondHand.SecondHandMarket.global.response.ErrorResponseWriter;
 import lombok.RequiredArgsConstructor;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -26,6 +28,7 @@ import java.util.List;
 public class SecurityConfig {
 
     private final JwtFilter jwtFilter;
+    private final ErrorResponseWriter errorResponseWriter;
 
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
@@ -84,6 +87,18 @@ public class SecurityConfig {
                 // JwtFilter를 UsernamePasswordAuthenticationFilter 앞에 등록
                 // 이유: Spring Security 기본 필터(UsernamePasswordAuthenticationFilter)가
                 //       실행되기 전에 JWT를 먼저 파싱하고 SecurityContext에 인증 정보를 설정해야 함
+            // [2-A] 인증 실패 / 권한 없음 응답을 ApiResponse JSON + code로 (N3)
+            //   이전: Spring 기본 403, 본문 없음 → 프론트가 에러 종류를 알 수 없었음
+            //   authenticationEntryPoint: 토큰 없이 보호된 API 호출 → 403 LOGIN_REQUIRED
+            //     (403을 유지하는 이유는 ErrorCode.LOGIN_REQUIRED 주석 참고 — 프론트는 401일 때만 재발급/로그인 이동)
+            //   accessDeniedHandler: 로그인했지만 권한 부족(일반 회원이 /api/admin/**) → 403 ACCESS_DENIED
+            //   만료·위조 토큰은 여기까지 오지 않고 JwtFilter가 401로 응답
+            .exceptionHandling(exception -> exception
+                    .authenticationEntryPoint((request, response, authException) ->
+                            errorResponseWriter.write(response, ErrorCode.LOGIN_REQUIRED))
+                    .accessDeniedHandler((request, response, accessDeniedException) ->
+                            errorResponseWriter.write(response, ErrorCode.ACCESS_DENIED))
+            )
             .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class); // JWT 필터 등록
         return http.build();
     }

@@ -7,7 +7,9 @@ import com.secondHand.SecondHandMarket.domain.user.Repository.UserRepository;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
 import com.secondHand.SecondHandMarket.global.response.ApiResponse;
+import com.secondHand.SecondHandMarket.global.util.ClientIpResolver;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
@@ -30,9 +32,13 @@ public class AuthController {
 
     // 로그인
     @PostMapping("/login")
+    // [2-A] 로그인 실패 횟수 제한(이메일+IP)에 쓰기 위해 클라이언트 IP를 함께 전달
+    //   IP는 nginx가 덮어쓰는 X-Real-IP 기준 (ClientIpResolver) — 클라이언트가 조작할 수 없음
     public ResponseEntity<ApiResponse<TokenResponse>> login(
-            @Valid @RequestBody LoginRequest request) {
-        return ResponseEntity.ok(ApiResponse.ok("로그인 성공", authService.login(request)));
+            @Valid @RequestBody LoginRequest request,
+            HttpServletRequest httpRequest) {
+        return ResponseEntity.ok(ApiResponse.ok("로그인 성공",
+                authService.login(request, ClientIpResolver.resolve(httpRequest))));
     }
 
     // Access Token 재발급

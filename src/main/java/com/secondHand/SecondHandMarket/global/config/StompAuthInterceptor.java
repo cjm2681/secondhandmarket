@@ -2,6 +2,7 @@ package com.secondHand.SecondHandMarket.global.config;
 
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.jwt.JwtProvider;
+import io.jsonwebtoken.Claims;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -54,9 +55,10 @@ public class StompAuthInterceptor implements ChannelInterceptor {
             if (token != null && token.startsWith("Bearer ")) {
                 token = token.substring(7);
                 try {
-                    jwtProvider.validateToken(token);
-                    Long userId = jwtProvider.getUserId(token);
-                    String role = jwtProvider.getRole(token);
+                    // [2-A] Access Token만 허용 (Refresh Token으로 채팅 연결 불가) — 2-1
+                    Claims claims = jwtProvider.parseClaims(token, JwtProvider.TokenType.ACCESS);
+                    Long userId = jwtProvider.getUserId(claims);
+                    String role = jwtProvider.getRole(claims);
 
                     // accessor.setUser(): 이후 STOMP 메시지에서 Principal로 사용 가능
                     // ChatController의 Principal principal 파라미터로 꺼낼 수 있음

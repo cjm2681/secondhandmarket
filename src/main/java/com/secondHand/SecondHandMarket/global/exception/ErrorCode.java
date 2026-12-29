@@ -35,6 +35,18 @@ public enum ErrorCode {
 
     // Auth
     INVALID_PASSWORD(HttpStatus.UNAUTHORIZED, "비밀번호가 올바르지 않습니다"),
+    // [2-A] LOGIN_FAILED: 로그인 실패 시 "없는 이메일"과 "틀린 비밀번호"를 같은 응답으로 (N1)
+    //   이전에는 USER_NOT_FOUND / INVALID_PASSWORD로 달라서 이메일 가입 여부가 드러났음
+    LOGIN_FAILED(HttpStatus.UNAUTHORIZED, "이메일 또는 비밀번호가 올바르지 않습니다"),
+    // [2-A] LOGIN_ATTEMPTS_EXCEEDED: 로그인 실패가 너무 많음 (이메일+IP 10회 또는 IP 50회 / 15분) — 무차별 대입 방지
+    LOGIN_ATTEMPTS_EXCEEDED(HttpStatus.TOO_MANY_REQUESTS, "로그인 시도가 너무 많습니다. 15분 후 다시 시도해주세요"),
+    // [2-A] LOGIN_REQUIRED / ACCESS_DENIED: Spring Security 인증 실패·권한 없음 응답 (N3)
+    //   이전에는 본문 없는 403이었음 → JSON + code로 통일
+    //   403을 유지하는 이유: 프론트(axios)는 401일 때 재발급/로그인 페이지 이동을 하므로,
+    //   토큰이 아예 없는 비로그인 사용자까지 401로 응답하면 의도치 않게 로그인 페이지로 이동할 수 있음
+    //   (만료·위조 토큰은 JwtFilter가 401 EXPIRED_TOKEN/INVALID_TOKEN으로 응답 → 재발급 흐름 유지)
+    LOGIN_REQUIRED(HttpStatus.FORBIDDEN, "로그인이 필요합니다"),
+    ACCESS_DENIED(HttpStatus.FORBIDDEN, "접근 권한이 없습니다"),
     EMAIL_NOT_VERIFIED(HttpStatus.FORBIDDEN, "이메일 인증이 필요합니다"),
     INVALID_TOKEN(HttpStatus.UNAUTHORIZED, "유효하지 않은 토큰입니다"),
     SAME_AS_CURRENT_PASSWORD(HttpStatus.BAD_REQUEST, "현재 비밀번호와 동일합니다"),
