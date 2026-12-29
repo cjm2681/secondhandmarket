@@ -1,5 +1,6 @@
 package com.secondHand.SecondHandMarket.domain.user.service;
 
+import com.secondHand.SecondHandMarket.domain.auth.dto.TokenResponse;
 import com.secondHand.SecondHandMarket.domain.auth.repository.EmailVerificationRedisRepository;
 import com.secondHand.SecondHandMarket.domain.user.Repository.UserRepository;
 import com.secondHand.SecondHandMarket.domain.user.dto.SignupRequest;
@@ -9,6 +10,8 @@ import com.secondHand.SecondHandMarket.domain.user.dto.UserResponse;
 import com.secondHand.SecondHandMarket.domain.user.entity.User;
 import com.secondHand.SecondHandMarket.global.exception.CustomException;
 import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
+import com.secondHand.SecondHandMarket.global.jwt.JwtProvider;
+import com.secondHand.SecondHandMarket.global.jwt.RefreshTokenRepository;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
@@ -22,6 +25,8 @@ public class UserService {
     private final UserRepository userRepository;
     private final PasswordEncoder passwordEncoder;
     private final EmailVerificationRedisRepository emailVerificationRedisRepository;
+    private final JwtProvider jwtProvider;
+    private final RefreshTokenRepository refreshTokenRepository;
 
     @Transactional
     public UserResponse signup(SignupRequest request) {
@@ -80,7 +85,12 @@ public class UserService {
     }
 
     @Transactional
-    public void updatePassword(Long userId, UpdatePasswordRequest request) {
+    // [2-B] 비밀번호 변경 → 새 토큰 쌍을 발급해 반환 (개정13 ②)
+    //   Refresh Token은 회원당 하나(RT:{userId})라 "다른 기기만 로그아웃"은 불가능
+    //   → 새 Refresh Token으로 덮어써서 기존 RT를 무효화: 다른 기기는 Access Token 만료(최대 15분) 뒤 재발급 실패 → 로그아웃
+    //   변경한 본인은 응답의 새 토큰을 저장하면 계속 로그인 유지
+    //   알려진 제한: 프론트가 아직 응답 토큰을 저장하지 않음 → 프론트 수정 전까지는 본인도 15분 뒤 재로그인 (프론트 후속 작업)
+    public TokenResponse updatePassword(Long userId, UpdatePasswordRequest request) {
         User user = userRepository.findById(userId)
                 .orElseThrow(() -> new CustomException(ErrorCode.USER_NOT_FOUND));
 
@@ -95,6 +105,12 @@ public class UserService {
         }
 
         user.updatePassword(passwordEncoder.encode(request.getNewPassword()));
+
+        String accessToken = jwtProvider.createAccessToken(user.getId(), user.getRole().name());
+        String refreshToken = jwtProvider.createRefreshToken(user.getId());
+        refreshTokenRepository.save(user.getId(), refreshToken);   // 기존 RT를 덮어씀 = 다른 기기 세션 무효화
+
+        return TokenResponse.of(accessToken, refreshToken);
     }
 
 

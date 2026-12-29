@@ -3,9 +3,6 @@ package com.secondHand.SecondHandMarket.domain.auth.controller;
 import com.secondHand.SecondHandMarket.domain.auth.dto.*;
 import com.secondHand.SecondHandMarket.domain.auth.service.AuthService;
 import com.secondHand.SecondHandMarket.domain.auth.service.EmailService;
-import com.secondHand.SecondHandMarket.domain.user.Repository.UserRepository;
-import com.secondHand.SecondHandMarket.global.exception.CustomException;
-import com.secondHand.SecondHandMarket.global.exception.ErrorCode;
 import com.secondHand.SecondHandMarket.global.response.ApiResponse;
 import com.secondHand.SecondHandMarket.global.util.ClientIpResolver;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -26,8 +23,6 @@ public class AuthController {
     private final AuthService authService;
 
     private final EmailService emailService;
-
-    private final UserRepository userRepository;
 
 
     // 로그인
@@ -60,16 +55,14 @@ public class AuthController {
 
 
     // 인증코드 발송
+    // [2-B] 가입된 이메일 확인(DUPLICATE_EMAIL)은 EmailService로 옮김 — 컨트롤러가 UserRepository를 직접 쓰지 않도록
+    //   발송 제한(쿨다운·일일 상한)에 IP가 필요해 ClientIpResolver(X-Real-IP)로 전달
     @PostMapping("/email")
     public ResponseEntity<ApiResponse<Void>> sendVerificationEmail(
-            @Valid @RequestBody EmailRequest request) {
+            @Valid @RequestBody EmailRequest request,
+            HttpServletRequest httpRequest) {
 
-        // 이미 가입된 이메일이면 거부
-        if (userRepository.existsByEmail(request.getEmail())) {
-            throw new CustomException(ErrorCode.DUPLICATE_EMAIL);
-        }
-
-        emailService.sendVerificationEmail(request.getEmail());
+        emailService.sendVerificationEmail(request.getEmail(), ClientIpResolver.resolve(httpRequest));
         return ResponseEntity.ok(ApiResponse.ok("인증코드가 발송되었습니다", null));
     }
 
@@ -85,11 +78,13 @@ public class AuthController {
 
 
     // 비밀번호 재설정 코드 발송
+    // [2-B] 가입되지 않은 이메일이어도 같은 성공 메시지 (N2) — 메시지도 "가입된 이메일이라면"으로 바꿔 사실과 맞춤
     @PostMapping("/password/reset-request")
     public ResponseEntity<ApiResponse<Void>> sendPasswordResetEmail(
-            @Valid @RequestBody EmailRequest request) {
-        emailService.sendPasswordResetEmail(request.getEmail());
-        return ResponseEntity.ok(ApiResponse.ok("재설정 코드가 발송되었습니다", null));
+            @Valid @RequestBody EmailRequest request,
+            HttpServletRequest httpRequest) {
+        emailService.sendPasswordResetEmail(request.getEmail(), ClientIpResolver.resolve(httpRequest));
+        return ResponseEntity.ok(ApiResponse.ok("가입된 이메일이라면 재설정 코드가 발송됩니다", null));
     }
 
     // 비밀번호 재설정

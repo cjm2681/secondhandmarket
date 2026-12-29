@@ -1,5 +1,6 @@
 package com.secondHand.SecondHandMarket.domain.user.controller;
 
+import com.secondHand.SecondHandMarket.domain.auth.dto.TokenResponse;
 import com.secondHand.SecondHandMarket.domain.user.dto.SignupRequest;
 import com.secondHand.SecondHandMarket.domain.user.dto.UpdatePasswordRequest;
 import com.secondHand.SecondHandMarket.domain.user.dto.UpdateProfileRequest;
@@ -58,12 +59,13 @@ public class UserController {
     }
 
     // 비밀번호 변경
+    // [2-B] 응답 data에 새 토큰 쌍(TokenResponse)을 담음 — 기존 Refresh Token은 무효화됨 (UserService.updatePassword 주석)
+    //   프론트는 accessToken/refreshToken을 저장해야 함 (프론트 후속 작업)
     @PatchMapping("/me/password")
-    public ResponseEntity<ApiResponse<Void>> updatePassword(
+    public ResponseEntity<ApiResponse<TokenResponse>> updatePassword(
             @AuthenticationPrincipal Long userId,
             @Valid @RequestBody UpdatePasswordRequest request) {
-        userService.updatePassword(userId, request);
-        return ResponseEntity.ok(ApiResponse.ok("비밀번호 변경 완료", null));
+        return ResponseEntity.ok(ApiResponse.ok("비밀번호 변경 완료", userService.updatePassword(userId, request)));
     }
 
 

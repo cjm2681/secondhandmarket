@@ -161,7 +161,13 @@ public class AuthService {
 
         user.updatePassword(passwordEncoder.encode(request.getNewPassword()));
 
-        // 3. 사용한 코드 삭제
+        // 3. 사용한 코드 삭제 (실패 카운터도 함께)
         emailVerificationRedisRepository.deleteResetCode(request.getEmail());
+
+        // 4. [2-B] Refresh Token 삭제 — 기존 로그인 세션 무효화
+        //   비밀번호를 재설정하는 이유는 대개 "비밀번호를 잊었거나 유출됐을 때" → 예전 비밀번호로 로그인해 둔 기기(공격자 포함)가
+        //   계속 재발급받지 못하게 함. 재설정은 비로그인 상태에서 하므로 본인 화면에는 영향 없음
+        //   알려진 제한: 이미 발급된 Access Token은 최대 15분 유효 (N7)
+        refreshTokenRepository.delete(user.getId());
     }
 }

@@ -1,6 +1,7 @@
 package com.secondHand.SecondHandMarket.domain.auth.service;
 
 import com.secondHand.SecondHandMarket.domain.auth.dto.LoginRequest;
+import com.secondHand.SecondHandMarket.domain.auth.dto.PasswordResetRequest;
 import com.secondHand.SecondHandMarket.domain.auth.dto.TokenResponse;
 import com.secondHand.SecondHandMarket.domain.auth.repository.EmailVerificationRedisRepository;
 import com.secondHand.SecondHandMarket.domain.auth.repository.LoginAttemptLimiter;
@@ -21,6 +22,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Date;
@@ -189,6 +191,40 @@ class AuthServiceTest {
         assertThat(tokens.getRefreshToken()).isEqualTo(legacyRefresh);
         assertThat(jwtProvider.getTokenType(jwtProvider.parseClaims(tokens.getAccessToken())))
                 .isEqualTo(JwtProvider.TokenType.ACCESS);
+    }
+
+    // ───────── 비밀번호 재설정 (2-B) ─────────
+
+    @Test
+    void 비밀번호를_재설정하면_코드를_지우고_Refresh_Token을_삭제한다() {
+        PasswordResetRequest request = new PasswordResetRequest();
+        ReflectionTestUtils.setField(request, "email", "me@test.com");
+        ReflectionTestUtils.setField(request, "code", "654321");
+        ReflectionTestUtils.setField(request, "newPassword", "new-password");
+        when(userRepository.findByEmail("me@test.com")).thenReturn(Optional.of(user(UserStatus.ACTIVE)));
+        when(passwordEncoder.encode("new-password")).thenReturn("NEW_HASH");
+
+        authService.resetPassword(request);
+
+        verify(emailService).verifyResetCode("me@test.com", "654321");
+        verify(emailVerificationRedisRepository).deleteResetCode("me@test.com");
+        // 예전 비밀번호로 로그인해 둔 기기(공격자 포함)는 더 이상 재발급 불가
+        verify(refreshTokenRepository).delete(1L);
+    }
+
+    @Test
+    void 재설정_코드가_틀리면_비밀번호도_토큰도_바뀌지_않는다() {
+        PasswordResetRequest request = new PasswordResetRequest();
+        ReflectionTestUtils.setField(request, "email", "me@test.com");
+        ReflectionTestUtils.setField(request, "code", "000000");
+        ReflectionTestUtils.setField(request, "newPassword", "new-password");
+        doThrow(new CustomException(ErrorCode.VERIFICATION_CODE_MISMATCH))
+                .when(emailService).verifyResetCode("me@test.com", "000000");
+
+        assertThat(errorOf(() -> authService.resetPassword(request)))
+                .isEqualTo(ErrorCode.VERIFICATION_CODE_MISMATCH);
+        verify(userRepository, never()).findByEmail(anyString());
+        verify(refreshTokenRepository, never()).delete(any());
     }
 
     // ───────── 로그아웃 ─────────

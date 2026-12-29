@@ -65,6 +65,12 @@ public enum ErrorCode {
     VERIFICATION_CODE_NOT_FOUND(HttpStatus.NOT_FOUND, "인증코드가 존재하지 않습니다. 다시 요청해주세요"),
     VERIFICATION_CODE_MISMATCH(HttpStatus.BAD_REQUEST, "인증코드가 일치하지 않습니다"),
     EMAIL_SEND_FAILED(HttpStatus.INTERNAL_SERVER_ERROR, "이메일 발송에 실패했습니다"),
+    // [2-B] VERIFICATION_ATTEMPTS_EXCEEDED: 인증·재설정 코드를 5회 틀림 → 코드 폐기, 다시 요청해야 함 (2-6)
+    VERIFICATION_ATTEMPTS_EXCEEDED(HttpStatus.TOO_MANY_REQUESTS, "인증코드 입력 횟수를 초과했습니다. 코드를 다시 요청해주세요"),
+    // [2-B] EMAIL_SEND_TOO_FREQUENT: 같은 이메일로 60초 안에 다시 발송 요청 (메일 폭탄 방지)
+    EMAIL_SEND_TOO_FREQUENT(HttpStatus.TOO_MANY_REQUESTS, "메일은 1분에 한 번만 보낼 수 있습니다. 잠시 후 다시 시도해주세요"),
+    // [2-B] EMAIL_DAILY_LIMIT_EXCEEDED: 하루 발송 상한 초과 (이메일당 10통 / IP당 30통)
+    EMAIL_DAILY_LIMIT_EXCEEDED(HttpStatus.TOO_MANY_REQUESTS, "오늘 보낼 수 있는 메일 횟수를 초과했습니다. 내일 다시 시도해주세요"),
     ALREADY_VERIFIED_EMAIL(HttpStatus.BAD_REQUEST, "이미 인증된 이메일입니다"),
 
 
